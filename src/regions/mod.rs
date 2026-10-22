@@ -29,15 +29,15 @@ pub mod telemetry_ext;
 
 pub use burst::{BurstRegs, BurstWindow};
 pub use calib::{
-    CalibKinematics, CalibMotor, CalibMotorExt, CalibPot, CalibRegs, CalibSense, CalibSenseExt,
-    CalibStamp, CalibThermal, CalibWinding,
+    CalibGear, CalibKinematics, CalibMotor, CalibMotorExt, CalibPot, CalibRegs, CalibSense,
+    CalibSenseExt, CalibStamp, CalibThermal, CalibWinding,
 };
 pub use config::{
     BaudRate, ConfigCommon, ConfigFaultCfg, ConfigFusion, ConfigLimits, ConfigLoopCurrent,
     ConfigLoopPosition, ConfigLoopVelocity, ConfigPosPhys, ConfigPosSoft, ConfigRegs,
     ConfigThermal, ConfigThermalExt, StallResponse,
 };
-pub use control::{BootMode, ControlBurst, ControlLifecycle, ControlRegs, ControlSystem, Mode};
+pub use control::{ControlBurst, ControlLifecycle, ControlRegs, Mode};
 pub use profile::{PROFILE_SLOTS, ProfileRegs, ProfileSlots, SPANS_PER_SLOT};
 pub use telemetry::{
     TelemetryCommon, TelemetryEstimates, TelemetryMode, TelemetryRefs, TelemetryRegs, TelemetryTick,
@@ -81,12 +81,15 @@ impl ControlTableCell {
     /// Soft limits init to physical limits per control-table doc.
     /// Caller must be sole writer (install-time, pre-IRQ).
     /// `v_undervolt_counts` is `config::DEFAULT_V_UNDERVOLT_MV` through the
-    /// board's terminal divider (`config::vmotor_counts`).
+    /// board's terminal divider (`config::vmotor_counts`), `rail_fold_q8`
+    /// `config::DEFAULT_RAIL_SOURCE_MOHM` through both chains
+    /// (`config::rail_fold_q8`).
     pub fn seed_config_defaults(
         &self,
         defaults: &ConfigDefaults,
         current: &CurrentDefaults,
         v_undervolt_counts: u16,
+        rail_fold_q8: u16,
     ) {
         crate::log::debug!(
             "seed CONFIG: phys=[{}, {}] counts  id={}  baud_idx={}",
@@ -120,11 +123,12 @@ impl ControlTableCell {
             cfg.limits.drive_polarity = config::DEFAULT_DRIVE_POLARITY;
             cfg.limits.stall_omega_max_cps = config::DEFAULT_STALL_OMEGA_MAX_CPS;
             cfg.limits.stall_time_ticks = config::DEFAULT_STALL_TIME_TICKS;
-            cfg.limits.stall_yield_counts = current.stall_yield_counts;
+            cfg.limits.i_cont_counts = current.i_cont_counts;
             cfg.limits.stall_release_counts = current.stall_release_counts;
-            cfg.limits.stall_tau_trip_counts = current.stall_tau_trip_counts;
+            cfg.limits.stall_tau_trip_counts = config::STALL_TAU_TRIP_OFF;
             cfg.limits.oc_trip_counts = current.oc_trip_counts;
             cfg.limits.oc_trip_ticks = config::DEFAULT_OC_TRIP_TICKS;
+            cfg.limits.thermal_tau_ms = config::DEFAULT_THERMAL_TAU_MS;
             cfg.thermal.derate_start_cc = config::DEFAULT_DERATE_START_CC;
             cfg.thermal.cutoff_cc = config::DEFAULT_CUTOFF_CC;
             cfg.thermal.recover_cc = config::DEFAULT_RECOVER_CC;
@@ -136,6 +140,7 @@ impl ControlTableCell {
             cfg.fault_cfg.pos_error_time_ticks = config::DEFAULT_POS_ERROR_TIME_TICKS;
             cfg.fault_cfg.sensor_delta_max = config::DEFAULT_SENSOR_DELTA_MAX;
             cfg.fault_cfg.sensor_bad_count = config::DEFAULT_SENSOR_BAD_COUNT;
+            cfg.fault_cfg.rail_fold_q8 = rail_fold_q8;
         });
     }
 
@@ -376,11 +381,12 @@ mod tests {
 
     /// Pins the CALIB layout: the kernel's blocks at the region front, then
     /// the rest of the host-written blocks contiguous through the stamp, the
-    /// RO board facts behind them.
+    /// RO board facts behind them; the gear class took the first reserved
+    /// byte after those, so nothing before it moved.
     #[test]
     fn calib_layout_keeps_the_host_written_blocks_contiguous() {
         use super::calib::addr::{
-            kinematics, motor, motor_ext, pot, pwm, sense, sense_ext, stamp, thermal, winding,
+            gear, kinematics, motor, motor_ext, pot, pwm, sense, sense_ext, stamp, thermal, winding,
         };
         assert_eq!(motor::R_Q12, super::CALIB_BASE_ADDR);
         assert_eq!(motor::KE_VPC_Q, 0x08A);
@@ -396,6 +402,7 @@ mod tests {
         assert_eq!(sense_ext::VMOTOR_BIAS_TOP_OHM, 0x0CA);
         assert_eq!(sense_ext::VMOTOR_BIAS_BOT_OHM, 0x0CC);
         assert_eq!(pwm::PWM_PERIOD_TICKS, 0x0CE);
+        assert_eq!(gear::GEAR_CLASS, 0x0D0);
         let f = ControlTable::FIELDS;
         let rw = |lo: u16, hi: u16| {
             f.iter()
@@ -404,15 +411,15 @@ mod tests {
         };
         assert!(rw(motor::R_Q12, stamp::PLANT_STAMP + 2));
         assert!(!rw(sense::SHUNT_R_MOHM, pwm::PWM_PERIOD_TICKS + 2));
+        assert!(rw(gear::GEAR_CLASS, gear::GEAR_CLASS + 1));
     }
 
-    /// `boot_mode` is an ABI pin: the burst block appends after
-    /// `ControlSystem`, and its explicit alignment byte keeps `ControlBurst`
-    /// two-byte aligned without repr(C) inserting invisible padding.
+    /// The burst block is an ABI pin: it stays put behind the two reserved
+    /// bytes `boot_mode` left, two-byte aligned without repr(C) inserting
+    /// invisible padding.
     #[test]
-    fn control_burst_appends_without_moving_boot_mode() {
-        use super::control::addr::{burst, system};
-        assert_eq!(system::BOOT_MODE, 0x194);
+    fn control_burst_stays_behind_the_reserved_system_bytes() {
+        use super::control::addr::burst;
         assert_eq!(burst::DUTY_Q15, 0x196);
         assert_eq!(burst::ARM, 0x198);
         assert_eq!(burst::PAGE, 0x199);

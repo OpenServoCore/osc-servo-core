@@ -29,7 +29,7 @@ pub const TAG: &str = "osc-plant-1";
 pub const UNSTAMPED: u16 = 0;
 
 /// The covered fields, in table order.
-pub const COVERED_NAMES: [&str; 39] = [
+pub const COVERED_NAMES: [&str; 40] = [
     "pos_min_phys_counts",
     "pos_max_phys_counts",
     "pos_min_soft_counts",
@@ -69,6 +69,7 @@ pub const COVERED_NAMES: [&str; 39] = [
     "angle_min_cdeg",
     "angle_max_cdeg",
     "gear_ratio_centi",
+    "gear_class",
 ];
 
 /// One covered byte span of the table.
@@ -220,7 +221,9 @@ pub fn covers(addr: u16, len: u16) -> bool {
 mod tests {
     use super::*;
     use crate::regions::calib::addr::stamp::PLANT_STAMP;
-    use crate::regions::config::addr::limits::CURRENT_LIMIT_COUNTS;
+    use crate::regions::config::addr::limits::{
+        CURRENT_LIMIT_COUNTS, I_CONT_COUNTS, STALL_TAU_TRIP_COUNTS,
+    };
     use crate::regions::{CALIB_BASE_ADDR, CALIB_REGION_SIZE};
 
     #[test]
@@ -237,11 +240,16 @@ mod tests {
             assert!(w[0].addr + w[0].width <= w[1].addr, "table order");
         }
         let hashed: u16 = COVERED.iter().map(|s| s.width).sum();
-        assert_eq!(hashed, 85);
+        assert_eq!(hashed, 86);
         let last = COVERED[COVERED.len() - 1];
         assert!(last.addr + last.width <= CALIB_BASE_ADDR + CALIB_REGION_SIZE);
         assert!(!covers(PLANT_STAMP, 2), "the stamp does not cover itself");
         assert!(!covers(CURRENT_LIMIT_COUNTS, 2), "user safety limit");
+        assert!(!covers(I_CONT_COUNTS, 2), "user continuous rating");
+        assert!(
+            !covers(STALL_TAU_TRIP_COUNTS, 2),
+            "user collision threshold"
+        );
     }
 
     #[test]
@@ -261,6 +269,8 @@ mod tests {
         t.calib.stamp.plant_stamp = empty;
         assert_eq!(compute(&t, None), empty, "the stamp is not covered");
         t.config.limits.current_limit_counts = 1200;
+        t.config.limits.i_cont_counts = 300;
+        t.config.limits.stall_tau_trip_counts = 900;
         assert_eq!(compute(&t, None), empty, "user limits are not covered");
         t.calib.motor.recip_ke_q = 3700;
         let ke = compute(&t, None);

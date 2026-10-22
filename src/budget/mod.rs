@@ -46,18 +46,48 @@ pub const TICK_PERIOD: u32 = CLOCK_HZ / TICK_HZ;
 pub const PHASES: usize = DECIM_MED as usize;
 
 /// The drive arm a tick ran: the closed current loop is the work that sets
-/// the budget. Off, Brake, Coast and OpenLoop share the open rows. A tick
-/// counts as Closed when its arm or the previous tick's was: the first
-/// parked tick measures the last driven window.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// the budget. Off, Brake and Coast share the open rows; OpenLoop has its
+/// own, over the open rows on every phase and over the closed means on
+/// some. A tick books its own arm or the previous tick's
+/// ([`Regime::booked`]): the first parked tick measures the last driven
+/// window. Event, TEL, bank and gamma(k) rows fold OpenLoop into Closed
+/// ([`Regime::event_row`]).
+#[repr(u8)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub enum Regime {
+    #[default]
     Open,
     Closed,
+    OpenLoop,
 }
 
 impl Regime {
-    pub const ALL: [Regime; 2] = [Regime::Open, Regime::Closed];
+    pub const ALL: [Regime; 3] = [Regime::Open, Regime::Closed, Regime::OpenLoop];
+    pub const EVENT_ROWS: [Regime; 2] = [Regime::Open, Regime::Closed];
+
+    /// The row a tick of this regime books and is budgeted on when it
+    /// carries an event, a TEL row or a bank.
+    pub const fn event_row(self) -> Regime {
+        match self {
+            Regime::OpenLoop => Regime::Closed,
+            r => r,
+        }
+    }
+
+    /// The regime of a tick between arms `self` and `other`: Closed over
+    /// OpenLoop over Open. A tick between Closed and OpenLoop is a mode
+    /// change, and the closed loop sets the budget.
+    pub const fn booked(self, other: Regime) -> Regime {
+        match (self, other) {
+            (Regime::Closed, _) | (_, Regime::Closed) => Regime::Closed,
+            (Regime::OpenLoop, _) | (_, Regime::OpenLoop) => Regime::OpenLoop,
+            _ => Regime::Open,
+        }
+    }
 }
+
+pub const REGIMES: usize = Regime::ALL.len();
+pub const EVENT_REGIMES: usize = Regime::EVENT_ROWS.len();
 
 /// Kernel tick body with no event on it, per regime and phase: the longest
 /// a window may show.
@@ -66,21 +96,27 @@ impl Regime {
 /// Open over the quiet, hold, parked hold and stepping windows' Open ticks,
 /// Closed over the same windows' Closed ticks. Open phases 0, 5 and 7, M:
 /// r3-refill, every gated window's Open ticks, 3 runs, less
-/// [`TICK_PUBLISH`]. Phase SLOW off its due period is a plain tick; the due
-/// body is [`SLOW_DUE`].
-pub const KERNEL: [[u32; PHASES]; 2] = [
+/// [`TICK_PUBLISH`]. OpenLoop, M: the openloop window's OpenLoop ticks, 3
+/// runs, the tick block's work in the row. Phase SLOW off its due period is
+/// a plain tick; the due body is [`SLOW_DUE`]. The limit split's additions
+/// are E, carried separately by [`LIMIT_SPLIT`] pending a probe refill.
+pub const KERNEL: [[u32; PHASES]; REGIMES] = [
     [811, 1070, 890, 932, 641, 954, 641, 803, 599, 593],
     [1403, 1610, 1684, 1469, 1613, 1520, 1181, 1346, 1139, 1127],
+    [1317, 1675, 1182, 1452, 1155, 1446, 1140, 1251, 1119, 1101],
 ];
 
 /// The same bodies' mean over a window: the most it may show.
 ///
 /// M: per phase the largest window mean of the same windows, Closed from
 /// the stepping windows. Open phases 0 and 7, M: r3-refill, every gated
-/// window's largest Open mean, 3 runs, less [`TICK_PUBLISH`].
-pub const KERNEL_MEAN: [[u32; PHASES]; 2] = [
+/// window's largest Open mean, 3 runs, less [`TICK_PUBLISH`]. OpenLoop,
+/// M: the openloop window's largest OpenLoop mean, 3 runs, at most the
+/// maximum's row (phases 3 and 5: the bodies barely vary).
+pub const KERNEL_MEAN: [[u32; PHASES]; REGIMES] = [
     [781, 1062, 867, 915, 622, 951, 611, 782, 578, 566],
     [1234, 1528, 1495, 1307, 1454, 1367, 994, 1175, 956, 948],
+    [1312, 1600, 1172, 1452, 1144, 1446, 1117, 1245, 1091, 1078],
 ];
 
 /// A window's mean is judged only over this many bodies.
@@ -89,13 +125,15 @@ pub const MEAN_MIN_BODIES: u32 = 100;
 /// The configuration take after a write, on top of [`KERNEL`], at most once
 /// per period, at phase SPARE_A and in place of the thermometer's
 /// stage there: the input span's word copy, the Ke belt, the thermometer's
-/// config, its bound and the terminal floor's store. It carries no TEL row:
-/// a burst starts neither on SPARE_A nor while a take is pending, and
-/// the host is silent through one. E: 557, the take and the bound it calls
-/// on the release disassembly with the fetch model (load/store 3.25, ALU 2,
-/// mul 10, taken transfer 6, call and return 12 HCLK; 84 loads and stores,
-/// 353, and the bound's worst path, 204), plus 10%.
-pub const REFRESH: u32 = 613;
+/// config, its bound, the continuous rating and its leak, and the terminal
+/// floor's store. It carries no TEL row: a burst starts neither on SPARE_A
+/// nor while a take is pending, and the host is silent through one. E:
+/// the take's longest path on matched release disassembly is 544.25
+/// HCLK, including the rating, its two log calls and the drive-polarity
+/// change. The unchanged thermometer bound adds 204, then 10% headroom.
+/// The fetch model prices loads/stores at 3.25, ALU at 2, multiplies at
+/// 10, taken transfers at 6, and call plus return at 12 HCLK.
+pub const REFRESH: u32 = 824;
 
 /// The tick block's work on every tick, on top of [`KERNEL`], whose bodies
 /// predate it, by regime and phase: the scan landed by the ADC DMA (the
@@ -108,10 +146,11 @@ pub const REFRESH: u32 = 613;
 /// Open), plus 10%; a phase that got cheaper, PUBLISH with its dropped
 /// duplicates, is not credited. The crest's shunt copy, two 4-byte
 /// instructions (6), is 7 in every cell. The release image prices under
-/// every row.
-pub const TICK_PUBLISH: [[u32; PHASES]; 2] = [
+/// every row. OpenLoop's rows were measured with the block: none.
+pub const TICK_PUBLISH: [[u32; PHASES]; REGIMES] = [
     [9, 38, 18, 7, 15, 28, 18, 7, 13, 16],
     [12, 65, 42, 32, 25, 35, 45, 7, 39, 43],
+    [0; PHASES],
 ];
 
 /// Code layout on top of every kernel row, maximum and mean: one source
@@ -122,17 +161,25 @@ pub const TICK_PUBLISH: [[u32; PHASES]; 2] = [
 /// [`TICK_PUBLISH`], on mean rows.
 pub const LAYOUT: u32 = 35;
 
+/// E, over the measured LIMITS and RAIL rows, maxima and means. Matched
+/// release builds with each phase out of line, longest executed paths,
+/// priced as REFRESH: LIMITS 450.75 -> 578 HCLK (58 more instructions,
+/// 9 more loads/stores, two fewer multiplies); RAIL 351.25 -> 404.75
+/// (17 more instructions, 6 more loads/stores, one more multiply).
+/// Each delta plus 10%, rounded up; the bench must refill both phases.
+pub const LIMIT_SPLIT: [u32; PHASES] = [0, 0, 0, 140, 0, 59, 0, 0, 0, 0];
+
 /// A plain tick's budget at `regime` and `phase`: its row, the tick
 /// block's work and layout.
 pub const fn tick_body(regime: Regime, phase: usize) -> u32 {
     let (r, p) = (regime as usize, phase % PHASES);
-    KERNEL[r][p] + TICK_PUBLISH[r][p] + LAYOUT
+    KERNEL[r][p] + TICK_PUBLISH[r][p] + LIMIT_SPLIT[p] + LAYOUT
 }
 
 /// The same plain ticks' mean over a window.
 pub const fn tick_body_mean(regime: Regime, phase: usize) -> u32 {
     let (r, p) = (regime as usize, phase % PHASES);
-    KERNEL_MEAN[r][p] + TICK_PUBLISH[r][p] + LAYOUT
+    KERNEL_MEAN[r][p] + TICK_PUBLISH[r][p] + LIMIT_SPLIT[p] + LAYOUT
 }
 
 /// Every tick of a TEL burst, on top of [`KERNEL`] and the lane: the row
@@ -194,34 +241,52 @@ pub const fn tel_lane(held: bool) -> u32 {
 pub const TEL_LANE_MEAN: u32 = 124;
 
 /// The SLOW block's first stage on its due tick (phase SLOW, every
-/// DECIM_SLOW periods): the permit lease, undervoltage and the
-/// thermometer's step on the tick's window, on top of the phase's row, per
-/// regime. E: the dearest path, a tracked seat (any drive that holds
-/// current), priced at 405 over the plain tick, plus 10%; no window has run
-/// it (r3-refill measured at most Open 252, Closed 351).
-pub const SLOW_DUE: [u32; 2] = [446, 446];
+/// DECIM_SLOW periods): the permit lease, undervoltage, the I2t heat and
+/// the thermometer's step on the tick's window, on top of the phase's
+/// row, per regime. E: the dearest path, a tracked seat (any drive that
+/// holds current), priced at 405 over the plain tick, plus the heat
+/// (`LimitState::heat`: 15 instructions, 3 loads and stores, one
+/// multiply, 46), plus 10%; no window has run it (r3-refill measured at
+/// most Open 252, Closed 351 before the heat).
+pub const SLOW_DUE: [u32; EVENT_REGIMES] = [496, 496];
 
 /// The second stage on the next period's SLOW phase: the thermometer's
-/// temperature, its seat rules and overtemperature. E: a tracked seat,
-/// priced at 330 over the plain tick, plus 10%.
-pub const SLOW_FINISH: u32 = 363;
+/// temperature, its seat rules and overtemperature, and the I2t ceiling.
+/// E: the tracked seat's original 330 HCLK plus 71.25 for I2t, then 10%.
+/// Matched out-of-line finish bodies on release disassembly add 23
+/// executed instructions, one load/store and two multiplies on the
+/// longest path (29 instructions in the static body).
+pub const SLOW_FINISH: u32 = 442;
 
 /// The finish that freezes a thermal reference window, in place of
 /// [`SLOW_FINISH`]: at most once per seat, 190 gated SLOW runs after it
-/// opens. E: priced at 330 over the plain tick, plus 10%.
-pub const SLOW_CLOSE: u32 = 363;
+/// opens. The same I2t ceiling runs here, so its E price is the finish's.
+pub const SLOW_CLOSE: u32 = SLOW_FINISH;
 
 /// The thermometer's stages on the spare phases (`kernel::phase`), on top
 /// of their rows. THERM_INSTALL: a frozen window's install the period
 /// after its finish (two reciprocal divides). THERM_SIDE: the NTC the
 /// period before a SLOW tick (a conversion and its bound once a second),
-/// or the derate and a cold check the period after a finish. THERM_INSTALL, E: priced at 531 over the plain
-/// tick, plus 10%; no bench window has run one. THERM_SIDE, M, above its E
+/// or the derate and a cold check the period after a finish. THERM_INSTALL,
+/// E: priced at 531 over the plain tick, plus 10%; no bench window has run one. THERM_SIDE, M, above its E
 /// 631: the stage tick over the window's plain maximum at the phase, 591
 /// (hold); in the TEL windows over the TEL tick's maximum, at most 402,
 /// since [`kernel_tick`] stacks the TEL row on it.
 pub const THERM_INSTALL: u32 = 585;
 pub const THERM_SIDE: u32 = 639;
+
+/// The drive direction check's stage on phase SPARE_B, on top of its row:
+/// a leg's end against the pot, its verdict or an anchor, while the wiring
+/// is unproven, on a SPARE_B no thermometer stage takes. Above both its E
+/// and its M: E, the dearest, a leg's end through the position table,
+/// priced on the release disassembly with the fetch model as [`REFRESH`]
+/// at 193 over the plain tick (the verdict that latches 181, an anchor
+/// 120), plus 10%, 212; M 219, the bench's two runs. It stays inside the
+/// thermometer's stage there, so the SPARE_B envelope is the same. The
+/// plain check rides the SPARE_B row: 9.25 proven, at most 40.5 unproven.
+pub const DRIVE_STAGE: u32 = 231;
+
+const _: () = assert!(DRIVE_STAGE <= THERM_SIDE);
 
 /// The tick-load counters' close every `kernel::HEALTH_CLOSE_TICKS` ticks, on top
 /// of the tick it lands on, and the catch-up it adds after a lost tick.
@@ -404,7 +469,7 @@ pub const fn spin_extra(baud_hz: u32) -> u32 {
 /// Kernel tick budget: the base for `regime` and `phase`, with the events
 /// the tick carried.
 pub const fn kernel_tick(regime: Regime, phase: usize, ev: Events) -> u32 {
-    let r = regime as usize;
+    let r = regime.event_row() as usize;
     let mut t = tick_body(regime, phase);
     if ev.refresh {
         t += REFRESH;
@@ -422,6 +487,9 @@ pub const fn kernel_tick(regime: Regime, phase: usize, ev: Events) -> u32 {
     }
     if ev.side {
         t += THERM_SIDE;
+    }
+    if ev.drive {
+        t += DRIVE_STAGE;
     }
     if ev.tel {
         // The lane leaves a banking tick be (its gate is under the poll),
@@ -452,6 +520,8 @@ pub struct Events {
     /// The thermometer's stages on phases SPARE_A and SPARE_B.
     pub install: bool,
     pub side: bool,
+    /// The drive direction check's stage on phase SPARE_B.
+    pub drive: bool,
     /// The tick-load counters closed a window.
     pub health: bool,
 }

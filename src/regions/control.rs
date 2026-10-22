@@ -14,22 +14,14 @@ pub enum Mode {
     Position = 3,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Enum)]
-#[repr(u8)]
-pub enum BootMode {
-    #[default]
-    App = 0,
-    Bootloader = 1,
-}
-
 #[repr(C)]
 #[derive(Copy, Clone, Default, Block)]
 #[ct_block(hooks = crate::regions::hooks::ControlTableHookEvents)]
 pub struct ControlLifecycle {
     pub torque_enable: bool,
     /// Let the motor stall on purpose: drops the stall trip and the endstop
-    /// band, and NOTHING else - the current limit and the thermal derate
-    /// still compose. Identification pushes into a hard stop to measure R and
+    /// band, and NOTHING else - the peak, I2t, thermometer and rail
+    /// ceilings still compose. Identification pushes into a hard stop to measure R and
     /// L, which is precisely what those two guards exist to prevent, and no
     /// soft-limit value can express it because a stop can sit AT the position
     /// rail. A write of true with torque on grants a lease of about a second
@@ -54,18 +46,12 @@ pub struct ControlLifecycle {
     ))]
     pub goal_position: i32,
     pub goal_velocity: i32,
+    /// Current-mode reference; magnitude cap in Velocity and Position.
+    /// Zero requests no cap in those modes. OpenLoop uses goal_duty.
     #[ct_field(le = &config::addr::limits::CURRENT_LIMIT_COUNTS, abs)]
     pub goal_current: i16,
     #[ct_field(skip)]
     pub _rsvd_tail: u16,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Block)]
-pub struct ControlSystem {
-    pub boot_mode: BootMode,
-    #[ct_field(skip)]
-    pub _rsvd_align: u8,
 }
 
 /// Shunt-burst request. `arm` is level, not an edge: 1 asks for a capture, 0
@@ -123,9 +109,10 @@ pub struct ControlTel {
     /// A committed nonzero write streams that many samples (one per fast
     /// tick, batched 16 per `Stream` frame), then stops and releases the
     /// line; 0 is disarmed. Composes with HOLD/COMMIT so a goal write and
-    /// the arm apply in the same instant. At most one second of ticks: the
-    /// host is silent for the whole burst.
-    #[ct_field(le = crate::tel::BURST_ROWS_MAX, hook = on_tel_count_write)]
+    /// the arm apply in the same instant. Any count the field holds arms: the
+    /// host is silent for the whole burst, and the kernel's own limits bound
+    /// the drive under it.
+    #[ct_field(hook = on_tel_count_write)]
     pub tel_count: u16,
 }
 
@@ -138,7 +125,10 @@ pub struct ControlTel {
 )]
 pub struct ControlRegs {
     pub lifecycle: ControlLifecycle,
-    pub system: ControlSystem,
+    // Was `boot_mode`, now a MGMT REBOOT arg (protocol sec 9.5); kept so
+    // the burst block keeps its addresses.
+    #[ct_section(skip)]
+    pub _rsvd_system: [u8; 2],
     pub burst: ControlBurst,
     pub pos_lut: ControlPosLut,
     #[ct_section(skip)]
