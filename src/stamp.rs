@@ -10,7 +10,7 @@
 //! in [`COVERED_NAMES`] and exported through the descriptor so hosts keep
 //! no second list. Not covered: identity and comms, the user-owned safety
 //! limits (current, thermal, undervolt, `duty_max_q15`), the raw sensor
-//! screen, the LMS step and cold R, and the RO board facts install re-seeds.
+//! screen, cold R, and the RO board facts install re-seeds.
 //!
 //! The LUT hashes as its 256 points LE, zeros while no table is live: a LUT
 //! that falls back to identity changes the stamp by itself.
@@ -57,8 +57,8 @@ pub const COVERED_NAMES: [&str; 40] = [
     "fric_fc_counts",
     "fric_fv_q016",
     "ke_vpc_q",
-    "th_alpha_q24",
-    "th_g_q016",
+    "th_rise_q016",
+    "th_rise2_q016",
     "ntc_raw_ref",
     "ntc_t_ref_cc",
     "ntc_k1_q88",
@@ -173,7 +173,7 @@ const TABLE_WORDS: usize = core::mem::size_of::<ControlTable>() / 32;
 
 /// [`COVERED`] as one bit per table byte: `covers` runs on every commit
 /// under the reply deadline, and a scan of the spans costs ~25 us on the
-/// chip (39 spans, two taken branches each, from flash).
+/// chip (40 spans, two taken branches each, from flash).
 const COVERED_BITS: [u32; TABLE_WORDS] = {
     let mut bits = [0u32; TABLE_WORDS];
     let mut i = 0;

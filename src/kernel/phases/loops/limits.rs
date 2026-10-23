@@ -3,11 +3,12 @@
 //! each term owning one physical quantity. i_lim = min of the peak cap
 //! (`current_limit_counts`, the nameplate stall current), the I2t budget's
 //! ceiling (copper, a one-node winding model on the held current), the
-//! thermometer's derate (copper, measured), the rail fold (a sagging
-//! source) and the application's `goal_current`; the press fold to
-//! `i_cont_counts` and the directional endstop come after. `fold` runs at
-//! MEDIUM and is compare/min only; the thermal ceilings are recomputed at
-//! the SLOW cadence and cached, the rail's at RAIL.
+//! winding estimate's derate (copper, the board NTC plus the rise on the
+//! same heat), the rail fold (a sagging source) and the application's
+//! `goal_current`; the press fold to `i_cont_counts` and the directional
+//! endstop come after. `fold` runs at MEDIUM and is compare/min only; the
+//! thermal ceilings are recomputed at the SLOW cadence and cached, the
+//! rail's at RAIL.
 
 use crate::kernel::{DECIM_MED, DECIM_SLOW, TICK_HZ};
 use crate::math::recip_div;
@@ -27,7 +28,7 @@ pub mod flag {
     pub const PERMIT: u8 = 1 << 3;
     /// The I2t budget's ceiling binds.
     pub const I2T: u8 = 1 << 4;
-    /// The winding thermometer's derate binds.
+    /// The winding estimate's derate binds.
     pub const DERATE: u8 = 1 << 5;
     /// The rail fold binds.
     pub const RAIL: u8 = 1 << 6;
@@ -39,14 +40,15 @@ pub mod flag {
 pub const SLOW_PERIOD_MS: u32 = 1000 * DECIM_MED as u32 * DECIM_SLOW as u32 / TICK_HZ;
 const _: () = assert!((1000 * DECIM_MED as u32 * DECIM_SLOW as u32).is_multiple_of(TICK_HZ));
 
-/// The longest leak: 2^12 SLOW periods, 65.5 s.
-pub const TAU_SHIFT_MAX: u32 = 12;
-/// Heat state guard bits: the leak's quantum at the longest leak is a
-/// sixteenth of a count squared.
-const HEAT_GUARD: u32 = 4;
+/// The longest leak: 2^14 SLOW periods, 262 s.
+pub const TAU_SHIFT_MAX: u32 = 14;
+/// Heat state guard bits: at the longest leak a rising heat settles
+/// within 2^(14 - 5) = 512 counts squared under the held square.
+const HEAT_GUARD: u32 = 5;
 /// The heat the state can hold: 12-bit shunt codes under a settle gain
 /// under 2.0 square to under this, and the guard keeps it inside i32.
 const HEAT_MAX: u32 = (i32::MAX as u32) >> HEAT_GUARD;
+const _: () = assert!(8190 * 8190 <= HEAT_MAX);
 /// The fold's fraction width: the budget left, under the ramp, is brought
 /// to this many bits before the one u32 multiply.
 const RAMP_Q: u32 = 16;
@@ -70,11 +72,11 @@ fn floor_log2(mut x: u32) -> u32 {
     k
 }
 
-/// The leak shift for `thermal_tau_ms`: the nearest power of two of SLOW
+/// The leak shift for `thermal_tau_s`: the nearest power of two of SLOW
 /// periods, so the EWMA's time constant lands within an octave of the
 /// winding's, 0 (one period) for anything under two.
-pub fn tau_shift(tau_ms: u16) -> u8 {
-    let periods = tau_ms as u32 / SLOW_PERIOD_MS;
+pub fn tau_shift(tau_s: u16) -> u8 {
+    let periods = tau_s as u32 * 1000 / SLOW_PERIOD_MS;
     if periods < 2 {
         return 0;
     }
@@ -160,8 +162,11 @@ pub struct Fold {
 /// for the first SLOW period; the base min still caps them at the cap.
 pub struct LimitState {
     stall_ticks: u32,
-    /// EWMA of the held current squared, counts^2 with `HEAT_GUARD` bits.
+    /// EWMAs of the warmed held current squared, counts^2 with
+    /// `HEAT_GUARD` bits: the rotor node (the I2t budget's heat) and the
+    /// body node.
     heat_qg: i32,
+    heat2_qg: i32,
     i2t_cache: u16,
     derate_cache: u16,
     rail_cache: u16,
@@ -174,6 +179,7 @@ impl LimitState {
         Self {
             stall_ticks: 0,
             heat_qg: 0,
+            heat2_qg: 0,
             i2t_cache: u16::MAX,
             derate_cache: u16::MAX,
             rail_cache: u16::MAX,
@@ -182,12 +188,24 @@ impl LimitState {
         }
     }
 
-    /// SLOW-rate: one step of the heat, `heat += (i^2 - heat) >> tau_shift`,
-    /// on the held current (0 with nothing driving). One multiply.
-    pub fn heat(&mut self, i_held: i16, tau_shift: u8) {
+    /// SLOW-rate: one step of both heats, `heat += (x - heat) >> shift`,
+    /// on the held current (0 with nothing driving) squared and warmed:
+    /// `x = i^2 x (1 + warm)`, `warm_q16` the copper's fractional
+    /// resistance rise in Q0.16 (`estimator::thermal::warm_q16`, under
+    /// 2^16, so with the square under 2^26 the product fits u32). Two
+    /// multiplies.
+    pub fn heat(&mut self, i_held: i16, warm_q16: u32, shifts: [u8; 2]) {
         let i = i_held.unsigned_abs() as u32;
-        let x_qg = ((i * i).min(HEAT_MAX) << HEAT_GUARD) as i32;
-        self.heat_qg += (x_qg - self.heat_qg) >> tau_shift;
+        let sq = (i * i).min(HEAT_MAX);
+        let x_qg = ((sq + (((sq >> 10) * warm_q16) >> 6)).min(HEAT_MAX) << HEAT_GUARD) as i32;
+        self.heat_qg += (x_qg - self.heat_qg) >> shifts[0];
+        self.heat2_qg += (x_qg - self.heat2_qg) >> shifts[1];
+    }
+
+    /// The heat states, counts squared: the winding estimate's inputs,
+    /// rotor then body.
+    pub fn heats(&self) -> [u32; 2] {
+        [self.heat_qg, self.heat2_qg].map(|h| (h >> HEAT_GUARD) as u32)
     }
 
     /// SLOW-rate: the I2t ceiling. The budget is `i_cont^2`; the cap while
@@ -212,8 +230,8 @@ impl LimitState {
         self.i2t_cache = (i_cont as u32 + ((over * left) >> ramp_shift.min(RAMP_Q))) as u16;
     }
 
-    /// SLOW-rate: the thermometer's derate ceiling. Foldback: full below
-    /// derate_start_cc, zero at cutoff_cc, linear between - self-regulating
+    /// SLOW-rate: the winding estimate's derate ceiling. Foldback: full
+    /// below derate_start_cc, zero at cutoff_cc, linear between - self-regulating
     /// (less current -> less heating -> equilibrium at "weaker but still
     /// holding"). A degenerate span (cutoff <= start, no table cross-gate)
     /// degrades to a step at cutoff. At 62.5 Hz the reciprocal's ~10
@@ -380,7 +398,7 @@ mod tests {
         i_cont_counts: u16,
         stall_release_counts: u16,
         stall_tau_trip_counts: u16,
-        thermal_tau_ms: u16,
+        thermal_tau_s: u16,
         derate_start_cc: i16,
         cutoff_cc: i16,
         v_undervolt_counts: u16,
@@ -399,7 +417,7 @@ mod tests {
                 i_cont_counts: self.i_cont_counts,
                 stall_release_counts: self.stall_release_counts,
                 stall_tau_trip_counts: self.stall_tau_trip_counts,
-                thermal_tau_ms: self.thermal_tau_ms,
+                thermal_tau_s: self.thermal_tau_s,
                 ..ConfigLimits::new()
             };
             limits.i_cont_counts = i_cont_or_cap(&limits);
@@ -449,7 +467,7 @@ mod tests {
     /// I2t ceiling at the finish.
     fn slow_period(st: &mut LimitState, i_held: i16, cfg: &LimitCfg) {
         let (limits, _, _) = cfg.blocks();
-        st.heat(i_held, tau_shift(limits.thermal_tau_ms));
+        st.heat(i_held, 0, [tau_shift(limits.thermal_tau_s), 0]);
         st.update_i2t(&limits, i_cont_log2(limits.i_cont_counts));
     }
 
@@ -461,7 +479,7 @@ mod tests {
         i_cont_counts: 300,
         stall_release_counts: 150,
         stall_tau_trip_counts: 1200,
-        thermal_tau_ms: 2048,
+        thermal_tau_s: 2,
         derate_start_cc: 8000,
         cutoff_cc: 10000,
         v_undervolt_counts: 700,
@@ -512,13 +530,52 @@ mod tests {
     fn tau_shift_rounds_to_the_nearest_octave() {
         assert_eq!(SLOW_PERIOD_MS, 16);
         assert_eq!(tau_shift(0), 0);
-        assert_eq!(tau_shift(16), 0);
-        assert_eq!(tau_shift(32), 1);
-        assert_eq!(tau_shift(2048), 7);
-        // 4000 ms is 250 periods, nearer 256 than 128
-        assert_eq!(tau_shift(4000), 8);
-        assert_eq!(tau_shift(4096), 8);
+        // 1 s is 62 periods, nearer 64 than 32
+        assert_eq!(tau_shift(1), 6);
+        // 4 s is 250 periods, nearer 256 than 128
+        assert_eq!(tau_shift(4), 8);
+        assert_eq!(tau_shift(66), 12);
+        // 115 s is 7187 periods, nearer 8192 than 4096
+        assert_eq!(tau_shift(115), 13);
+        assert_eq!(tau_shift(262), 14);
         assert_eq!(tau_shift(u16::MAX), TAU_SHIFT_MAX as u8);
+    }
+
+    /// At the longest leak the step stays live down to the guard's dead
+    /// band: a hold at 100 counts heats to within 512 counts^2 of its
+    /// square, and rest leaks back to within the same band of 0.
+    #[test]
+    fn heat_at_the_longest_leak_still_moves() {
+        let shift = TAU_SHIFT_MAX as u8;
+        let mut st = LimitState::new();
+        for _ in 0..20 << TAU_SHIFT_MAX {
+            st.heat(100, 0, [shift, shift]);
+        }
+        let [h1, h2] = st.heats();
+        assert!(h1 >= 10_000 - 512, "{h1}");
+        assert!(h1 <= 10_000);
+        assert_eq!(h2, h1, "the same input on the same leak");
+        for _ in 0..20 << TAU_SHIFT_MAX {
+            st.heat(0, 0, [shift, shift]);
+        }
+        assert!(st.heats()[0] <= 512, "{}", st.heats()[0]);
+    }
+
+    /// The warm factor raises the input by the copper's resistance rise:
+    /// 0.1 in Q0.16 on 400 counts reads 175975 counts squared, the
+    /// largest factor on the largest square stays inside the state, and
+    /// each node leaks on its own shift.
+    #[test]
+    fn the_input_is_the_square_warmed_and_each_node_has_its_own_leak() {
+        let mut st = LimitState::new();
+        st.heat(400, 6554, [0, 0]);
+        assert_eq!(st.heats(), [175_975, 175_975]);
+        st.heat(400, 0, [0, 1]);
+        assert_eq!(st.heats(), [160_000, 167_987]);
+        let mut st = LimitState::new();
+        st.heat(i16::MIN, (1 << 16) - 1, [0, 0]);
+        assert_eq!(st.heats(), [HEAT_MAX, HEAT_MAX]);
+        assert!(st.heat_qg >= 0);
     }
 
     #[test]
@@ -707,7 +764,7 @@ mod tests {
     #[test]
     fn i2t_burst_folds_monotone_and_recovers() {
         let cfg = LimitCfg {
-            thermal_tau_ms: 1024,
+            thermal_tau_s: 1,
             ..CFG
         };
         let mut st = LimitState::new();
@@ -746,7 +803,7 @@ mod tests {
                 let cfg = LimitCfg {
                     current_limit_counts: cap,
                     i_cont_counts: rating,
-                    thermal_tau_ms: 16,
+                    thermal_tau_s: 0,
                     ..CFG
                 };
                 let mut st = LimitState::new();
@@ -764,9 +821,9 @@ mod tests {
 
     #[test]
     fn i2t_budget_scales_with_tau() {
-        let at_cap = |tau_ms: u16| {
+        let at_cap = |tau_s: u16| {
             let cfg = LimitCfg {
-                thermal_tau_ms: tau_ms,
+                thermal_tau_s: tau_s,
                 ..CFG
             };
             let mut st = LimitState::new();
@@ -777,7 +834,7 @@ mod tests {
                 })
                 .count()
         };
-        let (short, long) = (at_cap(1024), at_cap(4096));
+        let (short, long) = (at_cap(1), at_cap(4));
         assert!(short >= 2 && long >= 4 * short - 1, "{short} vs {long}");
     }
 
@@ -1042,12 +1099,12 @@ mod tests {
 
     /// the permit drops the detectors and the endstop and nothing
     /// else. A permit that also dropped a ceiling would cook a winding or
-    /// brown the rail out, so the cap, the I2t budget, the thermometer and
+    /// brown the rail out, so the cap, the I2t budget, the derate and
     /// the rail still bind under it.
     #[test]
     fn permit_lifts_detectors_never_ceilings() {
         let cfg = LimitCfg {
-            thermal_tau_ms: 1024,
+            thermal_tau_s: 1,
             ..CFG
         };
         let press = FoldIn {
