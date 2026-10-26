@@ -20,7 +20,7 @@ pub enum Mode {
 pub struct ControlLifecycle {
     pub torque_enable: bool,
     /// Let the motor stall on purpose: drops the stall trip and the endstop
-    /// band, and NOTHING else - the peak, I2t, derate and rail
+    /// band, and NOTHING else - the peak, derate and rail
     /// ceilings still compose. Identification pushes into a hard stop to measure R and
     /// L, which is precisely what those two guards exist to prevent, and no
     /// soft-limit value can express it because a stop can sit AT the position
@@ -50,8 +50,14 @@ pub struct ControlLifecycle {
     /// Zero requests no cap in those modes. OpenLoop uses goal_duty.
     #[ct_field(le = &config::addr::limits::CURRENT_LIMIT_COUNTS, abs)]
     pub goal_current: i16,
-    #[ct_field(skip)]
-    pub _rsvd_tail: u16,
+    /// Bus dead-man, kernel ticks (20 kHz: 20000 is one second, 65535 about
+    /// 3.3 s). On the experiment image (kernel sec 2.7) a nonzero value with
+    /// torque on is a countdown that every instruction the bus dispatches
+    /// to this servo reloads and a TEL burst holds; at zero the kernel
+    /// latches `deadman` and the drive coasts until the torque enable ack.
+    /// Torque off clears the countdown; a fresh enable starts it from the
+    /// field. 0 is off. The production image accepts and ignores it.
+    pub bus_deadman_ticks: u16,
 }
 
 /// Shunt-burst request. `arm` is level, not an edge: 1 asks for a capture, 0
@@ -71,6 +77,18 @@ pub struct ControlBurst {
     pub chans: u8,
     #[ct_field(skip)]
     pub _rsvd_align: u8,
+}
+
+/// STAT lamp flash, the bench clapper. A committed nonzero write lights the
+/// lamp for that many control ticks (20 kHz: 2000 is 100 ms, 65535 about
+/// 3.3 s) above every other lamp rule, then the field reads 0 again. The
+/// host's own time of the write is the event; the lamp follows within one
+/// main-loop pass. Sits where `boot_mode` was (now a MGMT REBOOT arg,
+/// protocol sec 9.5), so the burst block keeps its addresses.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Block)]
+pub struct ControlStat {
+    pub stat_flash_ticks: u16,
 }
 
 /// Paged window onto the position table in RAM (`pos_lut` module).
@@ -125,10 +143,7 @@ pub struct ControlTel {
 )]
 pub struct ControlRegs {
     pub lifecycle: ControlLifecycle,
-    // Was `boot_mode`, now a MGMT REBOOT arg (protocol sec 9.5); kept so
-    // the burst block keeps its addresses.
-    #[ct_section(skip)]
-    pub _rsvd_system: [u8; 2],
+    pub stat: ControlStat,
     pub burst: ControlBurst,
     pub pos_lut: ControlPosLut,
     #[ct_section(skip)]

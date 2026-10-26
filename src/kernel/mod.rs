@@ -6,7 +6,7 @@
 //! `phase`: CONTROL and the edges, fusion, trajectory and position, limits,
 //! velocity, vbus and detectors, slow, publishes); SLOW every DECIM_SLOW
 //! periods inside the medium half in two stages a period apart (undervolt
-//! and the I2t heat on the due tick; the winding estimate, its derate and
+//! and the heats on the due tick; the winding estimate, its derate and
 //! overtemp on the next period's). The schedule itself is one table
 //! (`scheduler::table`); the loops and detectors the phases run live in
 //! `phases::loops`. The medium half leaves the fast half a `Command`. Only
@@ -23,10 +23,13 @@ pub mod phases;
 mod scheduler;
 
 pub use config::{KernelConfig, SPAN_END, SPAN_START};
+#[cfg(not(feature = "experiment"))]
 pub use phases::loops::current::CurrentLoop;
 pub use phases::loops::limits::{IBand, LimitState};
+#[cfg(not(feature = "experiment"))]
 pub use phases::loops::position::PosOut;
 pub use phases::loops::trajectory::TrajGen;
+#[cfg(not(feature = "experiment"))]
 pub use phases::loops::velocity::VelocityLoop;
 pub use scheduler::table::{
     DECIM_MED, DECIM_SLOW, HEALTH_CLOSE_PHASE, HEALTH_CLOSE_TICKS, HEALTH_LOST_MAX, TICK_HZ,
@@ -34,5 +37,5 @@ pub use scheduler::table::{
 };
 pub use scheduler::{Kernel, KernelTiming, ProbeTags};
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "experiment")))]
 mod tests;

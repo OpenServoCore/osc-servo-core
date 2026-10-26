@@ -131,7 +131,6 @@ impl ControlTableCell {
             cfg.limits.thermal_tau_s = config::DEFAULT_THERMAL_TAU_S;
             cfg.thermal.derate_start_cc = config::DEFAULT_DERATE_START_CC;
             cfg.thermal.cutoff_cc = config::DEFAULT_CUTOFF_CC;
-            cfg.thermal.recover_cc = config::DEFAULT_RECOVER_CC;
             cfg.thermal.v_undervolt_counts = v_undervolt_counts;
             cfg.fault_cfg.pos_error_counts = config::DEFAULT_POS_ERROR_COUNTS;
             cfg.fault_cfg.pos_error_time_ticks = config::DEFAULT_POS_ERROR_TIME_TICKS;
@@ -153,6 +152,10 @@ impl ControlTableCell {
             common.hardware_revision = hw_rev;
             common.firmware_version = crate::FIRMWARE_VERSION;
             common.capability_flags = table::CAP_TEL_ROWS;
+            #[cfg(feature = "experiment")]
+            {
+                common.capability_flags |= table::CAP_EXPERIMENT;
+            }
             common.tel_row_bytes_max = crate::tel::ROW_BYTES_MAX as u8;
             common.tel_chunks_max = crate::tel::CHUNKS_MAX as u8;
         });
@@ -210,6 +213,10 @@ mod tests {
             assert_eq!(t.config.common.hardware_revision, 3);
             assert_eq!(t.config.common.firmware_version, crate::FIRMWARE_VERSION);
             assert_ne!(t.config.common.capability_flags & table::CAP_TEL_ROWS, 0);
+            assert_eq!(
+                t.config.common.capability_flags & table::CAP_EXPERIMENT != 0,
+                cfg!(feature = "experiment")
+            );
             assert_eq!(t.config.common.tel_row_bytes_max, 12);
             assert_eq!(t.config.common.tel_chunks_max, 2);
         });
@@ -501,7 +508,7 @@ mod tests {
         use super::telemetry::addr::{estimates, limits, refs, tick};
         use super::telemetry_ext::addr::{health, limits_ext, therm};
         assert_eq!(
-            [tick::POS, tick::VCAL, tick::VBUS_RAW, tick::NTC_RAW],
+            [tick::POS, tick::VREF_RAW, tick::VBUS_RAW, tick::NTC_RAW],
             [0x224 + 20, 0x23A, 0x23C, 0x23E]
         );
         assert_eq!(
