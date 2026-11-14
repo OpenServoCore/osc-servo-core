@@ -18,6 +18,8 @@ use crate::estimator::bias::Zero;
 use crate::estimator::{BiasTracker, window};
 use crate::kernel::KernelTiming;
 use crate::kernel::config::KernelConfig;
+#[cfg(not(feature = "experiment"))]
+use crate::math::sat_clamp;
 use crate::regions::telemetry::tick_flag;
 use crate::traits::{DecayMode, MotorCmd};
 use crate::{RegionStorageRaw, Shared};
@@ -107,7 +109,8 @@ pub struct Fast {
     #[cfg(not(feature = "experiment"))]
     bemf_min_ticks: u16,
     i_settle_gain: window::SettleGain,
-    /// Shunt zero-current offset in use; the medium step publishes it to
+    /// Shunt zero-current offset in use, read every tick; the medium half
+    /// feeds it once a period (`track_bias`) and publishes it to
     /// `current_bias_counts`.
     bias: BiasTracker,
     oc: OcDetector,
@@ -132,15 +135,25 @@ pub struct Fast {
     bridge: Bridge,
     settle: u8,
     /// Last window-valid measurement, 0 from the first tick nothing drives:
-    /// the current the observer and the tick block's `i_tick_counts` read.
-    /// A window under the floor holds it, as the drive still pushes there;
-    /// with no drive the winding current is gone within a period, and every
-    /// window under a zero duty is invalid, so the 0 holds until the drive
-    /// resumes.
+    /// the current the observer, the limits and the tick block's
+    /// `i_tick_counts` read. A window under the floor holds it under
+    /// OpenLoop, as the drive still pushes there, and under the current
+    /// loop takes the reference, the current its command is built for
+    /// (`drive`); with no drive the winding current is gone within a
+    /// period, and every window under a zero duty is invalid, so the 0
+    /// holds until the drive resumes.
     pub(in crate::kernel) i_meas_last: i16,
     /// Last v-valid drive-window differential (va - vb), the tick block's
     /// `vdiff_counts` - same hold-last-valid pattern as `i_meas_last`.
     pub(in crate::kernel) vdiff_last: i16,
+    /// `KernelTiming::bridge_min_ticks` less one, 0 with the gate off: a
+    /// commanded width of 1 up to it comes out as no pulse.
+    #[cfg(not(feature = "experiment"))]
+    dropped_max_ticks: u16,
+    /// The width the next tick's window follows was such a command: the
+    /// current loop does not take that window's reading.
+    #[cfg(not(feature = "experiment"))]
+    dropped: bool,
 }
 
 impl Fast {
@@ -166,6 +179,10 @@ impl Fast {
             settle: ZERO_SETTLE_TICKS,
             i_meas_last: 0,
             vdiff_last: 0,
+            #[cfg(not(feature = "experiment"))]
+            dropped_max_ticks: timing.bridge_min_ticks.saturating_sub(1),
+            #[cfg(not(feature = "experiment"))]
+            dropped: false,
         }
     }
 
@@ -217,6 +234,38 @@ impl Fast {
         self.bias.counts()
     }
 
+    /// The bias tracker's sample, once a period from the PUBLISH phase:
+    /// the zero moves with board temperature, over minutes. Ahead of this
+    /// tick's `drive`, so the bridge state still names the command this
+    /// frame's trough ran under.
+    #[inline(always)]
+    pub fn track_bias(&mut self, shared: &Shared) {
+        let zero = match self.bridge {
+            Bridge::Drive => window::trough_is_brake(
+                self.decay,
+                self.ticks as u32,
+                self.pwm_arr,
+                self.bias_brake_min_ticks,
+            )
+            .then_some(Zero::Awake),
+            _ if self.settle != 0 => None,
+            Bridge::Asleep => Some(Zero::Asleep),
+            Bridge::Brake | Bridge::Coast => Some(Zero::Awake),
+        };
+        // the sample loads, and reads a wide code as the middle of its
+        // band, only on a period that feeds
+        if let Some(zero) = zero {
+            self.bias
+                .update(zero, shared.adc_mid_q4(shared.frame().current_trough()));
+        }
+    }
+
+    /// The bias tracker's aging step, once a SLOW period.
+    #[inline(always)]
+    pub fn age_bias(&mut self) {
+        self.bias.age();
+    }
+
     /// One tick's measurement against the window the PREVIOUS tick's
     /// command drove: this frame's scan sampled the period that command
     /// drove, so terminal and sign attribution stay correct across sign
@@ -236,20 +285,11 @@ impl Fast {
             cfg.i_window_min_ticks,
             cfg.v_floor_ticks[self.decay as usize],
         );
-        let zero = match self.bridge {
-            Bridge::Drive => {
-                window::trough_is_brake(self.decay, ticks, self.pwm_arr, self.bias_brake_min_ticks)
-                    .then_some(Zero::Awake)
-            }
-            _ if self.settle != 0 => None,
-            Bridge::Asleep => Some(Zero::Asleep),
-            Bridge::Brake | Bridge::Coast => Some(Zero::Awake),
-        };
-        self.bias.update(zero, frame.current_trough());
         // gated here, not only inside: a window under the floor skips the
         // zero's rounding and the settle-gain band lookup on the tick path
         let i_meas = if sel.i_valid {
             window::i_from_frame(
+                shared,
                 frame,
                 sel,
                 fwd,
@@ -272,7 +312,7 @@ impl Fast {
         // negative of the logical drive direction every consumer expects.
         // m is 0 or -1: (v ^ m) - m negates without a branch
         let m = cfg.limits.drive_polarity as i32 - 1;
-        let vdiff = window::vdiff_from_frame(frame, sel).map(|v| (v ^ m) - m);
+        let vdiff = window::vdiff_from_frame(shared, frame, sel).map(|v| (v ^ m) - m);
         if let Some(vdiff) = vdiff {
             // 12-bit taps: |vdiff| <= 4095
             self.vdiff_last = vdiff as i16;
@@ -320,14 +360,9 @@ impl Fast {
         faults: &FaultLatch,
     ) -> MotorCmd {
         // a fault raised this tick, fast or medium, disables this tick's
-        // drive; the loop-reset bookkeeping follows at the medium step. A
-        // motor wired against `drive_polarity` runs on: the winding short
-        // stops it whichever way its leads go, and drives nothing
+        // drive; the loop-reset bookkeeping follows at the medium step
         let drive = if faults.mask() == 0 {
             cmd.drive
-        } else if faults.code() == faults::CODE_DRIVE_REVERSED {
-            core::hint::cold_path();
-            Drive::Brake
         } else {
             core::hint::cold_path();
             Drive::Off
@@ -337,11 +372,9 @@ impl Fast {
         let out = if let Drive::Closed { u_ff_vc } = drive {
             if cmd.i_ref_cc == 0 && m.i_meas.is_none() && (cmd.band.hi == 0 || cmd.band.lo == 0) {
                 core::hint::cold_path();
-                // endstop-clamped ref with no window: the honest-zero
-                // feed below makes e = 0, freezing the PI at whatever
-                // sub-floor duty it unwound to - stalled at an endstop
-                // that grinds the gears forever (bench: 18% duty held
-                // into the rail). Brake shorts the winding, passively
+                // endstop-clamped ref with no window: the loop below
+                // would command the feed-forward alone, and a zero duty
+                // holds nothing. Brake shorts the winding, passively
                 // holding against whatever momentum remains; it must be
                 // commanded explicitly - chip-side Drive{0, Slow} maps to
                 // coast. Scoped to a collapsed band so a transient i_ref
@@ -352,20 +385,36 @@ impl Fast {
                 self.decay = DecayMode::Slow;
                 MotorCmd::Brake
             } else {
-                // An invalid window only happens below the sampling
-                // floor, where the duty is too small to push real
-                // current: 0 is the honest estimate THERE, and it lets
-                // the PI lift off zero duty - a strict freeze would
-                // deadlock (no duty -> no window -> e = 0 -> no duty). OC
-                // and the estimators keep the strict validity view.
-                let i_loop = Some(m.i_meas.unwrap_or(0));
+                // No window only happens under the sampling floor, where
+                // the bridge is a voltage source and nothing reads the
+                // winding: the loop commands the reference's volts
+                // (`CurrentLoop::step`) and the held current is that
+                // reference. Fed a zero instead, the integrator moves
+                // `ki x i_ref` a tick whatever the winding carries and
+                // walks the command across the band
+                // (`the_command_never_integrates_under_the_shunt_floor`).
+                // The overcurrent trip and the back-EMF sums keep the
+                // strict validity view.
+                // The first window read after a command the bridge drops
+                // reads far over the winding current, and on the
+                // proportional gain that one reading reverses the drive:
+                // the loop takes it as no reading. `ticks` still holds
+                // the width this frame measured, the one the next tick's
+                // window follows; a width of 0 wraps out of the range.
+                let taken = m.i_meas.filter(|_| !self.dropped);
+                self.dropped = self.ticks.wrapping_sub(1) < self.dropped_max_ticks;
+                if m.i_meas.is_none() {
+                    self.i_meas_last =
+                        sat_clamp(cmd.i_ref_cc, i16::MIN as i32, i16::MAX as i32) as i16;
+                }
                 let duty = self.cur.step(
                     cmd.i_ref_cc,
-                    i_loop,
+                    taken,
                     u_ff_vc,
                     &cmd.rail,
                     cmd.vbus_recip_q15,
                     &cfg.loop_current,
+                    cfg.r_loop_q12,
                 );
                 self.duty_q15 = duty;
                 // closed-loop decay is fixed Slow (spec: config enum

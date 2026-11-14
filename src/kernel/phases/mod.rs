@@ -6,10 +6,14 @@
 //! the schedule's table; every value is
 //! written by the phase that computes it and read by the later phases and
 //! by the fast half. The experiment image (`experiment`, kernel sec 2.7)
-//! swaps in a medium half of CONTROL, the bus dead-man and PUBLISH alone.
+//! swaps in a medium half of CONTROL, the bus dead-man, the bias
+//! tracker's aging and PUBLISH alone; `deadman` gives the production half
+//! the same dead-man.
 
 #[cfg(not(feature = "experiment"))]
 mod control;
+#[cfg(any(feature = "experiment", feature = "deadman"))]
+mod deadman;
 #[cfg(feature = "experiment")]
 mod experiment;
 pub(in crate::kernel) mod fast;
@@ -35,7 +39,7 @@ pub(in crate::kernel) use control::Control;
 pub(in crate::kernel) use experiment::Medium;
 
 #[cfg(not(feature = "experiment"))]
-use self::loops::faults::{Detectors, DriveCheck, FaultLatch};
+use self::loops::faults::{Detectors, FaultLatch};
 #[cfg(not(feature = "experiment"))]
 use self::loops::limits::{IBand, LimitState};
 #[cfg(not(feature = "experiment"))]
@@ -62,11 +66,33 @@ use crate::regions::control::Mode;
 /// and the glitch screen.
 #[cfg(not(feature = "experiment"))]
 pub(in crate::kernel) fn pos_q4(shared: &Shared, lut_live: bool, raw: u16) -> u16 {
-    if lut_live {
-        shared.pos_lut_q4(raw)
+    pos_q4_band_gain(shared, lut_live, raw).0
+}
+
+/// [`pos_q4`] and the linearized counts per raw count of its interval:
+/// the table or the identity at the pot channel's code, plus the ADC
+/// wide-code step. The step is raw counts ahead of the table, so a live
+/// table is read again at the corrected raw count, in the interval that
+/// holds it; on the identity it is the bare slot. The band gain stays the
+/// code's own interval's.
+#[cfg(not(feature = "experiment"))]
+#[inline(always)]
+pub(in crate::kernel) fn pos_q4_band_gain(shared: &Shared, lut_live: bool, raw: u16) -> (u16, u16) {
+    let (pos, band_gain_q4) = if lut_live {
+        shared.pos_lut_q4_band_gain(raw)
     } else {
-        pos_lut::identity_q4(raw)
+        (pos_lut::identity_q4(raw), pos_lut::GRID as u16)
+    };
+    let wide_q4 = shared.adc_wide_q4(raw);
+    if wide_q4 == 0 {
+        return (pos, band_gain_q4);
     }
+    if lut_live {
+        // keeps the second read out of the steady tick's straight line
+        core::hint::cold_path();
+        return (shared.pos_lut_at_q4(raw, wide_q4 as u8), band_gain_q4);
+    }
+    (pos.wrapping_add(wide_q4), band_gain_q4)
 }
 
 #[cfg(not(feature = "experiment"))]
@@ -104,7 +130,8 @@ pub(in crate::kernel) struct Medium {
     permit_ticks: u8,
     permit_gen: u8,
     det: Detectors,
-    pub(in crate::kernel) drive: DriveCheck,
+    #[cfg(feature = "deadman")]
+    deadman: deadman::Deadman,
     te_prev: bool,
     run_prev: bool,
     mode_prev: Mode,
@@ -114,6 +141,9 @@ pub(in crate::kernel) struct Medium {
     pub(in crate::kernel) omega_ref_q16: i32,
     /// Anti-hunt hold from the position loop; the drive parks on it.
     pub(in crate::kernel) hold: bool,
+    /// Consecutive medium ticks the position loop has reported `near`, up
+    /// to `position::HOLD_SETTLE_TICKS`, where the hold is settled.
+    pub(in crate::kernel) near_ticks: u8,
 }
 
 #[cfg(not(feature = "experiment"))]
@@ -123,7 +153,7 @@ impl Medium {
             dt_med_q32: timing.dt_med_q32,
             recip_arr_q24: timing.recip_arr_q24,
             // primed so the FIRST period runs the slow block: the winding
-            // estimate and the derate exist before any consumer sees them
+            // estimate exists before any consumer sees it
             slow_periods: DECIM_SLOW - 1,
             ctl: Control::default(),
             run: false,
@@ -143,21 +173,30 @@ impl Medium {
             permit_ticks: 0,
             permit_gen: 0,
             det: Detectors::new(),
-            drive: DriveCheck::new(),
+            #[cfg(feature = "deadman")]
+            deadman: deadman::Deadman::new(),
             te_prev: false,
             run_prev: false,
             mode_prev: Mode::OpenLoop,
             i_ref_cc: 0,
             omega_ref_q16: 0,
             hold: false,
+            near_ticks: 0,
         }
     }
 
     /// First tick: the observer starts at the measurement, the winding
     /// estimate at the NTC ahead of the first SLOW tick, its fault with
     /// it, so a failed NTC never drives.
-    pub fn seed(&mut self, pos_q4: u16, ntc_raw: u16, cfg: &KernelConfig, faults: &mut FaultLatch) {
+    pub fn seed(
+        &mut self,
+        pos_q4: u16,
+        ntc_raw: u16,
+        cfg: &KernelConfig,
+        shared: &Shared,
+        faults: &mut FaultLatch,
+    ) {
         self.fusion.seed(pos_q4);
-        self.estimate(ntc_raw, cfg, faults);
+        self.estimate(ntc_raw, cfg, shared, faults);
     }
 }

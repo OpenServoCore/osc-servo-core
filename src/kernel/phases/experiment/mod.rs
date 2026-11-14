@@ -1,32 +1,28 @@
 //! The experiment image's medium half (kernel sec 2.7): CONTROL, the bus
-//! dead-man and PUBLISH. No loop, no estimator, no limit: the fast half
-//! drives the OpenLoop goal as written, and the overcurrent trip and the
-//! dead-man are the only raise points.
+//! dead-man, the bias tracker's aging and PUBLISH with the tracker's
+//! feed. No loop, no estimator, no limit: the fast half drives the
+//! OpenLoop goal as written, and the overcurrent trip and the dead-man are
+//! the only raise points.
 
+use super::deadman::Deadman;
 use super::fast::{Command, Drive, Fast};
-use super::loops::faults::{self, FaultLatch};
+use super::loops::faults::FaultLatch;
+use super::loops::limits::flag;
 use crate::kernel::config::KernelConfig;
-use crate::kernel::{DECIM_MED, KernelTiming};
+use crate::kernel::{DECIM_SLOW, KernelTiming};
 use crate::regions::control::{ControlLifecycle, Mode};
 use crate::{RegionStorageRaw, Shared};
 
 #[cfg(test)]
 mod tests;
 
-/// The bus dead-man countdown of `bus_deadman_ticks`, stepped once per
-/// medium period on the RAIL phase.
-struct Deadman {
-    /// Ticks left; 0 while off, lapsed or torque off.
-    ticks: u16,
-    /// `Shared::bus_gen` at the last reload.
-    bus_gen: u8,
-}
-
 pub(in crate::kernel) struct Medium {
     /// CONTROL as the CONTROL phase read it.
     life: ControlLifecycle,
     te_prev: bool,
     deadman: Deadman,
+    /// Medium periods toward the next SLOW period.
+    pub(in crate::kernel) slow_periods: u8,
 }
 
 impl Medium {
@@ -34,10 +30,8 @@ impl Medium {
         Self {
             life: ControlLifecycle::default(),
             te_prev: false,
-            deadman: Deadman {
-                ticks: 0,
-                bus_gen: 0,
-            },
+            deadman: Deadman::new(),
+            slow_periods: 0,
         }
     }
 
@@ -51,6 +45,7 @@ impl Medium {
         cmd: &mut Command,
     ) {
         let p = shared.table.region_ptr();
+        self.deadman.see(shared);
         // SAFETY: a read of a transport-owned region - a raw-pointer
         // volatile block copy, no `&T` formed, an aligned repr(C) block
         // inside the static table (single-writer contract on `Kernel`).
@@ -62,8 +57,7 @@ impl Medium {
         if enable_edge {
             faults.clear();
             fast.ack();
-            self.deadman.ticks = life.bus_deadman_ticks;
-            self.deadman.bus_gen = shared.bus_gen();
+            self.deadman.start(life.bus_deadman_ticks);
         }
         self.te_prev = life.torque_enable;
         cmd.drive = self.drive(cfg, faults);
@@ -82,44 +76,46 @@ impl Medium {
         }
     }
 
-    /// RAIL: the dead-man's period. An instruction the bus dispatched since
-    /// the last period reloads the countdown from the field; a streaming
-    /// burst holds it; else it counts the period down, and at zero with
-    /// the field nonzero the fault latches. Out of line, so the tick body
-    /// keeps its shape.
+    /// RAIL: the dead-man's period (`Deadman::step`). Out of line, so the
+    /// tick body keeps its shape.
     #[inline(never)]
     #[rustc_align(4)]
-    pub(in crate::kernel) fn deadman(
-        &mut self,
-        shared: &Shared,
-        streaming: bool,
-        faults: &mut FaultLatch,
-    ) {
+    pub(in crate::kernel) fn deadman(&mut self, streaming: bool, faults: &mut FaultLatch) {
         let life = &self.life;
-        if !life.torque_enable {
-            self.deadman.ticks = 0;
-            return;
-        }
-        let bus_gen = shared.bus_gen();
-        if bus_gen != self.deadman.bus_gen {
-            self.deadman.bus_gen = bus_gen;
-            self.deadman.ticks = life.bus_deadman_ticks;
-        } else if !streaming {
-            self.deadman.ticks = self.deadman.ticks.saturating_sub(DECIM_MED as u16);
-            if self.deadman.ticks == 0 && life.bus_deadman_ticks != 0 {
-                faults.raise(faults::BIT_DEADMAN, faults::CODE_DEADMAN);
-            }
+        self.deadman.step(
+            life.torque_enable,
+            life.bus_deadman_ticks,
+            streaming,
+            faults,
+        );
+    }
+
+    /// SLOW, every DECIM_SLOW periods: the bias tracker's aging step, the
+    /// image's whole slow block. It holds no TX lane.
+    #[inline(always)]
+    pub(in crate::kernel) fn slow(&mut self, fast: &mut Fast) {
+        self.slow_periods += 1;
+        if self.slow_periods >= DECIM_SLOW {
+            self.slow_periods = 0;
+            fast.age_bias();
         }
     }
 
-    /// PUBLISH: the bias, the mode and the fault; the estimates, limits
-    /// and thermal fields keep their boot zero, nothing computes them.
+    /// PUBLISH: the bias, the mode, the fault and the permit bit of
+    /// `limit_flags`; the estimates, the other limits and the thermal
+    /// fields keep their boot zero, nothing computes them.
     pub(in crate::kernel) fn publish(&self, shared: &Shared, faults: &FaultLatch, fast: &Fast) {
         let p = shared.table.region_ptr();
+        // the dead-man stands in for the stall permit lease, so its loaded
+        // countdown is the grant the burst arm reads for a seat outside the
+        // soft limits (kernel sec 2.7)
+        let permit = self.life.torque_enable && self.deadman.loaded();
         // SAFETY: sole-telemetry-writer contract (`Kernel` doc); volatile
         // per-field stores.
         unsafe {
             (&raw mut (*p).telemetry.refs.current_bias_counts).write_volatile(fast.bias_counts());
+            (&raw mut (*p).telemetry.limits.limit_flags)
+                .write_volatile(permit as u8 * flag::PERMIT);
             let md = &raw mut (*p).telemetry.mode;
             (&raw mut (*md).mode_active).write_volatile(Mode::OpenLoop as u8);
             (&raw mut (*md).fault_code).write_volatile(faults.code());

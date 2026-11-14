@@ -95,8 +95,9 @@ pub struct TelemetryTick {
     #[ct_field(access = ro)]
     pub current_trough: u16,
     /// Window-selected, bias-subtracted, settle-gained, signed current
-    /// (`window::i_from_frame`), held through windows the shunt cannot read,
-    /// 0 from the first tick nothing drives.
+    /// (`window::i_from_frame`), 0 from the first tick nothing drives.
+    /// Through windows the shunt cannot read it holds under OpenLoop and
+    /// is the current reference under the closed loops.
     #[ct_field(access = ro)]
     pub i_tick_counts: i16,
     /// Drive-window `va - vb`, logical sign, held through windows the
@@ -166,10 +167,10 @@ pub struct TelemetryEstimates {
 #[derive(Copy, Clone, Block)]
 pub struct TelemetryRefs {
     /// Zero-current sense-chain output in use, raw ADC counts, driver
-    /// awake: the boot rest measurement, then tracked from every settled
-    /// tick the shunt carries no current - torque off, a brake or coast, a
-    /// Slow-decay brake trough (`estimator::bias`). Published at the medium
-    /// boundary.
+    /// awake: the boot rest measurement, then tracked from one sample a
+    /// control period while the shunt carries no current - torque off, a
+    /// settled brake or coast, a Slow-decay brake trough
+    /// (`estimator::bias`). Published at the medium boundary.
     #[ct_field(access = ro)]
     pub current_bias_counts: u16,
     /// Boot-measured motor-terminal divider bias (terminals high-impedance),

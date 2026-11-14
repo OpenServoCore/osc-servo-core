@@ -1,13 +1,15 @@
 //! The experiment image's pins: OpenLoop as written, the trip, the bus
-//! dead-man and the publish. On a copy of the kernel tests' fake rig: the
-//! production tests compile out with the feature.
+//! dead-man, the bias tracker and the publish. On a copy of the kernel
+//! tests' fake rig: the production tests compile out with the feature.
 
+use crate::estimator::bias::{self, BiasTracker, Zero};
 use crate::estimator::{bemf, window};
 use crate::kernel::phases::loops::faults;
-use crate::kernel::{DECIM_MED, Kernel, KernelTiming, phase};
+use crate::kernel::phases::loops::limits::flag;
+use crate::kernel::{DECIM_MED, DECIM_SLOW, Kernel, KernelTiming, phase};
 use crate::regions::control::Mode;
 use crate::traits::{ControlIo, DecayMode, Motor, MotorCmd, Sensors, TelStream};
-use crate::{ControlTable, RegionStorage, SensorFrame, Shared};
+use crate::{ControlTable, RegionStorage, SensorFrame, Shared, adc};
 
 const BIAS: u16 = 2048;
 const ARR: u16 = 1200;
@@ -24,6 +26,7 @@ const TIMING: KernelTiming = KernelTiming {
     bias_brake_min_ticks: 600,
     v_trough_min_ticks: 0,
     bemf_min_ticks: 0,
+    bridge_min_ticks: 0,
     i_settle_gain: window::SettleGain::UNITY,
 };
 
@@ -332,6 +335,284 @@ fn the_deadman_counts_bus_silence() {
     let mut k = kernel();
     scan(&mut k, &sh, f, 5000);
     assert!(drives(&k));
+}
+
+/// A nonzero field written under torque arms the dead-man and trips
+/// nothing, wherever the write and its touch land against the CONTROL
+/// read. From 0 at the enable edge: a write of 400 landing with its touch
+/// at tick 2, between CONTROL and RAIL, is carried by the CONTROL at 10
+/// and loaded on the RAIL at 15, so the silence lapses at tick 415. A
+/// touch at tick 2 ahead of the write, as a write frame's dispatch is
+/// ahead of its commit, then the write with its own touch at tick 12,
+/// loads on the RAIL at 25: tick 425.
+#[test]
+fn the_deadman_reloads_a_field_written_under_torque() {
+    let f = frame(2000, BIAS);
+    let drives = |k: &Kernel<FakeIo, FakeTel>| {
+        fault(k) == 0 && matches!(last_cmd(k), MotorCmd::Drive { .. })
+    };
+    let lapsed = |k: &Kernel<FakeIo, FakeTel>| {
+        fault(k) == faults::BIT_DEADMAN && matches!(last_cmd(k), MotorCmd::Disabled)
+    };
+    let write = |sh: &Shared, ticks: u16| {
+        sh.table
+            .with_mut(|t| t.control.lifecycle.bus_deadman_ticks = ticks);
+        sh.bus_touch();
+    };
+
+    // the write and its touch at tick 2: ticks 2..414 drive, 415 coasts
+    let sh = Shared::new();
+    seed(&sh);
+    torque_on(&sh, 8000, 0);
+    let mut k = kernel();
+    scan(&mut k, &sh, f, 2);
+    write(&sh, 400);
+    scan(&mut k, &sh, f, 2 * DECIM_MED as u32);
+    assert!(drives(&k), "a field written under torque trips nothing");
+    scan(&mut k, &sh, f, 415 - 22);
+    assert!(drives(&k));
+    k.on_scan(f, &sh);
+    assert!(lapsed(&k));
+
+    // a touch at tick 2 ahead of the write at 12: 425 coasts
+    let sh = Shared::new();
+    seed(&sh);
+    torque_on(&sh, 8000, 0);
+    let mut k = kernel();
+    scan(&mut k, &sh, f, 2);
+    sh.bus_touch();
+    scan(&mut k, &sh, f, 10);
+    write(&sh, 400);
+    scan(&mut k, &sh, f, 2 * DECIM_MED as u32);
+    assert!(drives(&k), "a field written under torque trips nothing");
+    scan(&mut k, &sh, f, 425 - 32);
+    assert!(drives(&k));
+    k.on_scan(f, &sh);
+    assert!(lapsed(&k));
+}
+
+/// The dead-man's loaded countdown publishes as the permit's grant, the bit
+/// the burst arm reads for a seat outside the soft limits: live from the
+/// enable edge, gone when the count lapses or torque goes off, never there
+/// with the field at zero.
+#[test]
+fn the_deadman_publishes_the_permit_grant() {
+    let f = frame(2000, BIAS);
+    let flags = |sh: &Shared| sh.table.with(|t| t.telemetry.limits.limit_flags);
+
+    let sh = Shared::new();
+    seed(&sh);
+    torque_on(&sh, 8000, 400);
+    let mut k = kernel();
+    run_to(&mut k, &sh, f, phase::SPARE_A);
+    assert_eq!(flags(&sh), flag::PERMIT, "a loaded countdown is the grant");
+    scan(&mut k, &sh, f, 400);
+    run_to(&mut k, &sh, f, phase::SPARE_A);
+    assert_eq!(fault(&k), faults::BIT_DEADMAN);
+    assert_eq!(flags(&sh), 0, "a lapsed count is no grant");
+
+    let sh = Shared::new();
+    seed(&sh);
+    torque_on(&sh, 8000, 400);
+    let mut k = kernel();
+    scan(&mut k, &sh, f, 100);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    run_to(&mut k, &sh, f, phase::SPARE_A);
+    assert_eq!(flags(&sh), 0, "torque off drops the grant");
+
+    let sh = Shared::new();
+    seed(&sh);
+    torque_on(&sh, 8000, 0);
+    let mut k = kernel();
+    scan(&mut k, &sh, f, 100);
+    run_to(&mut k, &sh, f, phase::SPARE_A);
+    assert_eq!(flags(&sh), 0, "no field, no grant");
+}
+
+/// The image keeps the bias tracker's feed: one sample a control period on
+/// the PUBLISH tick and none on the other nine phases, asleep and under
+/// drive alike. Against a trough far from the zero every sample moves the
+/// zero in use by a count or more, so it steps on the PUBLISH ticks alone,
+/// by what one sample moves the tracker, and the same tick's publish
+/// carries it.
+#[test]
+fn the_zero_takes_one_sample_a_period_at_publish() {
+    const PERIODS: u32 = 5;
+    for (torque, zero) in [(false, Zero::Asleep), (true, Zero::Awake)] {
+        let sh = Shared::new();
+        seed(&sh);
+        if torque {
+            torque_on(&sh, 8000, 0);
+        }
+        let mut k = kernel();
+        // the zero's own value until the bridge state has settled: torque
+        // off, or a Slow drive whose trough is a wide brake half
+        let near = frame(2000, BIAS + 300);
+        scan(&mut k, &sh, near, 10 * DECIM_MED as u32);
+        assert_eq!(k.fast.bias_counts(), BIAS);
+        let mut far = near;
+        far.current_trough = BIAS - 1600;
+        let mut model = BiasTracker::new();
+        model.seed(BIAS);
+        let mut samples = 0;
+        for tick in 0..PERIODS * DECIM_MED as u32 {
+            let next = k.phase;
+            let before = k.fast.bias_counts();
+            k.on_scan(far, &sh);
+            let after = k.fast.bias_counts();
+            if next == phase::PUBLISH {
+                samples += 1;
+                assert_ne!(after, before, "{zero:?} tick {tick}");
+                assert_eq!(
+                    after,
+                    model.update(zero, (far.current_trough as u32) << adc::ADC_Q4_SHIFT),
+                    "{zero:?} tick {tick}"
+                );
+                let published = sh.table.with(|t| t.telemetry.refs.current_bias_counts);
+                assert_eq!(published, after, "{zero:?} tick {tick}");
+            } else {
+                assert_eq!(after, before, "{zero:?} tick {tick}");
+            }
+        }
+        assert_eq!(samples, PERIODS, "{zero:?}");
+        assert_eq!(matches!(last_cmd(&k), MotorCmd::Drive { .. }), torque);
+    }
+}
+
+/// The image keeps the tracker's aging, its whole slow block: one step
+/// every DECIM_SLOW periods on the SLOW phase, and an unfed zero is stale
+/// after `STALE_PERIODS` of them. The brake feeds the awake zero, then
+/// torque goes off. Through the last SLOW period of the horizon the rest
+/// sits far off, so every sample moves the asleep zero by a count or more:
+/// the awake zero in use holds until the step that ends the horizon and
+/// moves with the next sample.
+#[test]
+fn an_unfed_zero_is_stale_after_stale_periods_of_slow() {
+    let sh = Shared::new();
+    seed(&sh);
+    write_config(&sh, |t| t.config.limits.openloop_zero_brake = true);
+    torque_on(&sh, 0, 0);
+    let mut k = kernel();
+    let rest = |trough: u16| SensorFrame {
+        current_trough: trough,
+        ..frame(2000, trough)
+    };
+    // the last awake sample is the PUBLISH ahead of the CONTROL phase that
+    // reads torque off
+    scan(&mut k, &sh, rest(BIAS), 100 * DECIM_MED as u32);
+    assert!(matches!(last_cmd(&k), MotorCmd::Brake));
+    assert_eq!(k.phase, phase::CONTROL);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    // one tick of `f`; whether it ran the aging step
+    let step = |k: &mut Kernel<FakeIo, FakeTel>, f: SensorFrame| {
+        let (next, before) = (k.phase, k.medium.slow_periods);
+        k.on_scan(f, &sh);
+        let aged = k.medium.slow_periods < before;
+        assert!(!aged || next == phase::SLOW);
+        aged
+    };
+    let (mut aged, mut ticks) = (0, 0);
+    while aged < bias::STALE_PERIODS - 1 {
+        aged += step(&mut k, rest(BIAS)) as u8;
+        ticks += 1;
+    }
+    assert!(ticks <= aged as u32 * DECIM_SLOW as u32 * DECIM_MED as u32);
+    assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
+    let far = rest(BIAS - 1600);
+    let mut samples = 0;
+    loop {
+        samples += (k.phase == phase::PUBLISH) as u32;
+        let last = step(&mut k, far);
+        assert_eq!(k.fast.bias_counts(), BIAS, "sample {samples}");
+        if last {
+            break;
+        }
+    }
+    assert_eq!(samples, DECIM_SLOW as u32);
+    assert_eq!(k.phase, phase::PUBLISH);
+    k.on_scan(far, &sh);
+    assert!(k.fast.bias_counts() < BIAS, "{}", k.fast.bias_counts());
+}
+
+/// The image reads a wide code as the middle of its band where the
+/// production image does, on what it computes: the window's shunt sample
+/// and taps, the zero, and so the trip. A drive with the crest shunt and
+/// each tap on a wide code reads the current and the differential the
+/// codes their slots up read without a map, the raw fields stay the
+/// codes, and a crest under the trip without its slot trips with it.
+#[test]
+fn a_wide_code_reads_mid_band_and_the_trip_follows() {
+    const TRIP: u16 = 1030;
+    // the held current, the differential, the fault mask and the zero in
+    // use after a drive on `f` under `map`
+    let run = |map: [u8; adc::ADC_WIDE_SLOTS], f: SensorFrame| {
+        let sh = Shared::new();
+        seed(&sh);
+        write_config(&sh, |t| {
+            t.config.limits.oc_trip_counts = TRIP;
+            t.calib.adc.adc_wide_mid_q4 = map;
+        });
+        torque_on(&sh, 8000, 0);
+        let mut k = kernel();
+        scan(&mut k, &sh, f, 10 * DECIM_MED as u32);
+        sh.table.with(|t| {
+            let b = &t.telemetry.tick;
+            assert_eq!(
+                (b.current_raw, b.vmotor_a, b.vmotor_b, b.current_trough),
+                (f.current, f.vmotor_a, f.vmotor_b, f.current_trough)
+            );
+            (
+                b.i_tick_counts,
+                b.vdiff_counts,
+                fault(&k),
+                t.telemetry.refs.current_bias_counts,
+            )
+        })
+    };
+    let none = [0u8; adc::ADC_WIDE_SLOTS];
+    let mut map = [0xa0u8; adc::ADC_WIDE_SLOTS];
+    map[0] = 0x60;
+    let stuck = SensorFrame {
+        current: 0x8ff,
+        vmotor_a: 0xbff,
+        vmotor_b: 0x0ff,
+        ..frame(2000, BIAS)
+    };
+    let mid = SensorFrame {
+        current: stuck.current + 10,
+        vmotor_a: stuck.vmotor_a + 10,
+        vmotor_b: stuck.vmotor_b + 6,
+        ..stuck
+    };
+    let want = run(none, mid);
+    assert_eq!(want, (0x8ff + 10 - BIAS as i16, 0xb00 + 4, 0, BIAS));
+    assert_eq!(run(map, stuck), want);
+    assert_eq!(run(none, stuck), (0x8ff - BIAS as i16, 0xb00, 0, BIAS));
+    // the crest on 0xbff: 1023 counts over the zero, 1033 with its slot
+    let hot = SensorFrame {
+        current: 0xbff,
+        ..frame(2000, BIAS)
+    };
+    assert_eq!(run(none, hot).2, 0);
+    assert_eq!(run(map, hot).2, faults::BIT_OVER_CURRENT);
+    // the zero on a wide code settles on the middle of its band
+    let sh = Shared::new();
+    seed(&sh);
+    write_config(&sh, |t| t.calib.adc.adc_wide_mid_q4 = map);
+    let mut k = kernel();
+    let rest = SensorFrame {
+        current_trough: 0x7ff,
+        ..frame(2000, 0x7ff)
+    };
+    scan(
+        &mut k,
+        &sh,
+        rest,
+        (12 << bias::ALPHA_SHIFT) * DECIM_MED as u32,
+    );
+    assert_eq!(k.fast.bias_counts(), 0x7ff + 10);
 }
 
 /// The publish carries what the image computes and nothing else: the bias

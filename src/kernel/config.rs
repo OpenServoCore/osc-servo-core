@@ -30,9 +30,9 @@ pub struct KernelConfig {
     pub loop_position: ConfigLoopPosition,
     pub limits: ConfigLimits,
     pub thermal: ConfigThermal,
-    pub fault_cfg: ConfigFaultCfg,
     pub fusion: ConfigFusion,
-    pub _rsvd_config_tail: [u8; 6],
+    pub fault_cfg: ConfigFaultCfg,
+    pub _rsvd_config_tail: [u8; 8],
     pub motor: CalibMotor,
     pub winding: CalibWinding,
     pub calib_thermal: CalibThermal,
@@ -51,6 +51,11 @@ pub struct KernelConfig {
     pub ol_floor_q15: u16,
     /// `v_floor_ticks` as duties, published at the OpenLoop decay.
     pub v_floor_q15: [u16; 2],
+    /// The winding resistance the current loop commands through on a tick
+    /// with no reading (`CurrentLoop::step`), Q.12 vcounts per ccount:
+    /// `motor.r_q12`, or the loop's own `i_kp_q88` where the winding is
+    /// unidentified, so its command still lifts over the window floor.
+    pub r_loop_q12: u32,
     pub therm: ThermCfg,
 }
 
@@ -74,8 +79,8 @@ const _: () = {
     );
     assert!(offset_of!(KernelConfig, limits) + s == offset_of!(ControlTable, config.limits));
     assert!(offset_of!(KernelConfig, thermal) + s == offset_of!(ControlTable, config.thermal));
-    assert!(offset_of!(KernelConfig, fault_cfg) + s == offset_of!(ControlTable, config.fault_cfg));
     assert!(offset_of!(KernelConfig, fusion) + s == offset_of!(ControlTable, config.fusion));
+    assert!(offset_of!(KernelConfig, fault_cfg) + s == offset_of!(ControlTable, config.fault_cfg));
     assert!(
         offset_of!(KernelConfig, _rsvd_config_tail) + s
             == offset_of!(ControlTable, config._rsvd_tail)
@@ -95,9 +100,9 @@ impl KernelConfig {
             loop_position: ConfigLoopPosition::new(),
             limits: ConfigLimits::new(),
             thermal: ConfigThermal::new(),
-            fault_cfg: ConfigFaultCfg::new(),
             fusion: ConfigFusion::new(),
-            _rsvd_config_tail: [0; 6],
+            fault_cfg: ConfigFaultCfg::new(),
+            _rsvd_config_tail: [0; 8],
             motor: CalibMotor::new(),
             winding: CalibWinding::new(),
             calib_thermal: CalibThermal::new(),
@@ -108,6 +113,7 @@ impl KernelConfig {
             v_floor_ticks: [0; 2],
             ol_floor_q15: 0,
             v_floor_q15: [0; 2],
+            r_loop_q12: 0,
             therm: ThermCfg::default(),
         }
     }
@@ -150,6 +156,11 @@ impl KernelConfig {
             unsafe { dst.add(i).write(src.add(i).read_volatile()) };
         }
         self.ke_unset = self.motor.recip_ke_q == 0 || self.motor.ke_vpc_q == 0;
+        // Q8.8 to Q.12: selected here, so the tick tests nothing
+        self.r_loop_q12 = match self.motor.r_q12 {
+            0 => (self.loop_current.i_kp_q88 as u32) << 4,
+            r => r as u32,
+        };
         let th = &self.calib_thermal;
         // a body node needs both its words: a tau alone is a gain of 0, a
         // gain alone would ride a one-period leak

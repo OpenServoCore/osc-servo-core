@@ -7,14 +7,14 @@ use super::phases::fast;
 use super::phases::loops::{duty_limit, faults, limits};
 use super::*;
 use crate::budget::Events;
-use crate::estimator::{OmegaSource, bemf, bias, window};
+use crate::estimator::{FusionObs, OmegaSource, bemf, bias, window};
 use crate::math::q_mul;
-use crate::pos_lut;
 use crate::regions::config::{StallResponse, ms_ticks};
 use crate::regions::control::Mode;
 use crate::regions::telemetry::tick_flag;
 use crate::traits::{ControlIo, DecayMode, Motor, MotorCmd, Sensors, TelStream};
 use crate::{ControlTable, RegionStorage, SensorFrame, Shared, TelemetryTick};
+use crate::{adc, pos_lut};
 
 const BIAS: u16 = 2048;
 const ARR: u16 = 1200;
@@ -32,6 +32,7 @@ const TIMING: KernelTiming = KernelTiming {
     bias_brake_min_ticks: 600,
     v_trough_min_ticks: 0,
     bemf_min_ticks: 0,
+    bridge_min_ticks: 27,
     i_settle_gain: window::SettleGain::UNITY,
 };
 
@@ -106,7 +107,6 @@ fn seed(shared: &Shared) {
         c.limits.openloop_decay = DecayMode::Slow;
         c.limits.openloop_zero_brake = false;
         c.limits.thermal_tau_s = 4;
-        c.thermal.derate_start_cc = 8000;
         c.thermal.cutoff_cc = 10000;
         c.thermal.v_undervolt_counts = 2200;
         // 1200 counts over 200 vcounts: 6 counts per vcount
@@ -475,6 +475,187 @@ fn permit_written_with_torque_off_never_grants() {
     for _ in 0..2 * SEC {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
         assert!(!permit_live(&k), "a torque-off request granted a lease");
+    }
+}
+
+// --- Bus dead-man -----------------------------------------------------------
+
+/// OpenLoop under torque from the boot tick, `bus_deadman_ticks` at `field`.
+fn deadman_seed(sh: &Shared, field: u16) {
+    seed(sh);
+    sh.table.with_mut(|t| {
+        let l = &mut t.control.lifecycle;
+        l.torque_enable = true;
+        l.mode = Mode::OpenLoop;
+        l.goal_duty = 8000;
+        l.bus_deadman_ticks = field;
+    });
+}
+
+/// The production image accepts the field and ignores it: a nonzero count
+/// with torque on and a silent bus never lapses.
+#[cfg(not(feature = "deadman"))]
+#[test]
+fn the_deadman_field_is_ignored_without_the_feature() {
+    let f = frame(2000, BIAS);
+    let sh = Shared::new();
+    deadman_seed(&sh, 400);
+    let mut k = kernel();
+    to_first_command(&mut k, &sh, f);
+    for _ in 0..5000 {
+        k.on_scan(f, &sh);
+        assert_eq!(k.faults.mask(), 0);
+        assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
+    }
+    sh.table
+        .with(|t| assert_eq!(t.telemetry.mode.fault_code, faults::CODE_NONE));
+}
+
+/// The `deadman` image's guard, on the experiment image's clock: the
+/// countdown steps DECIM_MED ticks on each RAIL phase, so a field of 400
+/// lapses on the 40th RAIL after the enable edge, tick 395 from an enable
+/// at the boot tick.
+#[cfg(feature = "deadman")]
+mod deadman {
+    use super::*;
+
+    /// A TEL stream the test switches on and off.
+    #[derive(Default)]
+    struct StreamTel {
+        streaming: bool,
+    }
+    impl TelStream for StreamTel {
+        fn on_publish(&mut self, _: impl FnOnce() -> bool) {}
+        fn streaming(&self) -> bool {
+            self.streaming
+        }
+    }
+
+    type K = Kernel<FakeIo, StreamTel>;
+
+    fn rig(sh: &Shared, field: u16) -> K {
+        deadman_seed(sh, field);
+        Kernel::with_tel(
+            FakeIo {
+                sensors: FakeSensors,
+                motor: FakeMotor { last: None },
+            },
+            StreamTel::default(),
+            TIMING,
+        )
+    }
+
+    fn scan(k: &mut K, sh: &Shared, f: SensorFrame, n: u32) {
+        for _ in 0..n {
+            k.on_scan(f, sh);
+        }
+    }
+
+    fn drives(k: &K) -> bool {
+        k.faults.mask() == 0 && matches!(k.io.motor.last, Some(MotorCmd::Drive { .. }))
+    }
+
+    fn lapsed(k: &K) -> bool {
+        k.faults.mask() == faults::BIT_DEADMAN
+            && matches!(k.io.motor.last, Some(MotorCmd::Disabled))
+    }
+
+    /// Bus silence under torque latches `deadman` and the drive goes off,
+    /// published as code 9 on bit 7; it stays off under torque until the
+    /// enable edge acks it, which restarts the countdown from the field.
+    #[test]
+    fn the_deadman_lapses_bus_silence_and_the_enable_edge_acks() {
+        let f = frame(2000, BIAS);
+        let sh = Shared::new();
+        let mut k = rig(&sh, 400);
+        scan(&mut k, &sh, f, 395);
+        assert!(drives(&k));
+        k.on_scan(f, &sh);
+        assert!(lapsed(&k));
+        run_to(&mut k, &sh, f, phase::SPARE_A);
+        sh.table.with(|t| {
+            assert_eq!(t.telemetry.mode.fault_code, faults::CODE_DEADMAN);
+            assert_eq!(t.telemetry.common.fault_flags, faults::BIT_DEADMAN);
+        });
+        assert_eq!(faults::CODE_DEADMAN, 9);
+        assert_eq!(faults::BIT_DEADMAN, 1 << 7);
+        for _ in 0..1000 {
+            k.on_scan(f, &sh);
+            assert!(lapsed(&k), "the lapse holds under torque");
+        }
+
+        // torque off, then the enable edge at the CONTROL of tick 1410:
+        // the 40th RAIL after it is tick 1805
+        sh.table
+            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        run_to(&mut k, &sh, f, phase::SLOW);
+        assert!(matches!(k.io.motor.last, Some(MotorCmd::Disabled)));
+        sh.table
+            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        run_to(&mut k, &sh, f, phase::CONTROL);
+        assert_eq!(k.faults.mask(), faults::BIT_DEADMAN);
+        scan(&mut k, &sh, f, 395);
+        assert!(drives(&k), "the ack clears the fault");
+        k.on_scan(f, &sh);
+        assert!(lapsed(&k));
+    }
+
+    /// An instruction dispatched at tick 300 reloads: the RAIL at 305
+    /// starts 400 afresh, so tick 705 is the lapse.
+    #[test]
+    fn the_deadman_reloads_on_a_dispatched_instruction() {
+        let f = frame(2000, BIAS);
+        let sh = Shared::new();
+        let mut k = rig(&sh, 400);
+        scan(&mut k, &sh, f, 300);
+        sh.bus_touch();
+        scan(&mut k, &sh, f, 405);
+        assert!(drives(&k));
+        k.on_scan(f, &sh);
+        assert!(lapsed(&k));
+    }
+
+    /// A stream from tick 100 holds the 300 ticks left; released at 1100,
+    /// they run out on the RAIL of tick 1395.
+    #[test]
+    fn the_deadman_holds_while_a_burst_streams() {
+        let f = frame(2000, BIAS);
+        let sh = Shared::new();
+        let mut k = rig(&sh, 400);
+        scan(&mut k, &sh, f, 100);
+        k.tel.streaming = true;
+        scan(&mut k, &sh, f, 1000);
+        assert!(drives(&k));
+        k.tel.streaming = false;
+        scan(&mut k, &sh, f, 295);
+        assert!(drives(&k));
+        k.on_scan(f, &sh);
+        assert!(lapsed(&k));
+    }
+
+    /// From 0 at the enable edge, a write of 400 landing with its touch at
+    /// tick 2 is carried by the CONTROL at 10 and loaded on the RAIL at
+    /// 15, so the silence lapses at tick 415; a zero field never trips.
+    #[test]
+    fn the_deadman_takes_a_field_written_under_torque() {
+        let f = frame(2000, BIAS);
+        let sh = Shared::new();
+        let mut k = rig(&sh, 0);
+        scan(&mut k, &sh, f, 5000);
+        assert!(drives(&k), "a zero field never trips");
+
+        let sh = Shared::new();
+        let mut k = rig(&sh, 0);
+        scan(&mut k, &sh, f, 2);
+        sh.table
+            .with_mut(|t| t.control.lifecycle.bus_deadman_ticks = 400);
+        sh.bus_touch();
+        scan(&mut k, &sh, f, 2 * DECIM_MED as u32);
+        assert!(drives(&k), "a field written under torque trips nothing");
+        scan(&mut k, &sh, f, 415 - 22);
+        assert!(drives(&k));
+        k.on_scan(f, &sh);
+        assert!(lapsed(&k));
     }
 }
 
@@ -1089,6 +1270,376 @@ fn current_mode_clamps_goal_to_i_lim() {
     assert_eq!(k.medium.i_ref_cc, -1200);
 }
 
+/// One Current-mode lift across a 40-tick shunt floor, and the three ticks
+/// from the first command at or over it.
+struct Lift {
+    /// The width commanded on the tick before the first command at or over
+    /// the floor.
+    before: u16,
+    /// The duty of that first command, of the tick that measured its
+    /// window, and of the tick after.
+    duty: [i16; 3],
+    /// The tick block and the fault mask on the tick that measured the
+    /// first read window.
+    i_tick_counts: i16,
+    i_valid: bool,
+    faults: u8,
+}
+
+/// The reference steps to 120 counts, whose volts clear the floor, from
+/// one whose volts sit under it: 10 counts with `dropped`, a pulse of a few
+/// ticks the bridge drops, otherwise 45, a pulse the bridge puts out. The
+/// first read window reads `first` counts over the zero and the next one
+/// `second`.
+fn lift(dropped: bool, first: u16, second: u16, oc_trip_counts: u16) -> Lift {
+    const FLOOR: u16 = 40;
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = if dropped { 10 } else { 45 };
+        t.calib.sense.i_window_min_ticks = FLOOR;
+        t.config.limits.oc_trip_counts = oc_trip_counts;
+        t.config.limits.oc_trip_ticks = 1;
+    });
+    let mut k = kernel();
+    let rest = frame(2000, BIAS);
+    ticks(&mut k, &sh, rest, 20);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.goal_current = 120);
+    let mut before = 0;
+    for _ in 0..200 {
+        before = k.fast.ticks;
+        k.on_scan(rest, &sh);
+        if k.fast.ticks >= FLOOR {
+            break;
+        }
+    }
+    assert!(k.fast.ticks >= FLOOR, "never over the floor");
+    let d0 = k.fast.duty_q15;
+    k.on_scan(frame(2000, BIAS + first), &sh);
+    let t = tick_block(&sh);
+    let (d1, faults) = (k.fast.duty_q15, k.faults.mask());
+    k.on_scan(frame(2000, BIAS + second), &sh);
+    Lift {
+        before,
+        duty: [d0, d1, k.fast.duty_q15],
+        i_tick_counts: t.i_tick_counts,
+        i_valid: t.tick_flags & tick_flag::I_VALID != 0,
+        faults,
+    }
+}
+
+/// The first shunt window read after a commanded pulse too narrow for the
+/// bridge to put out reads far over the winding current (bench: a median
+/// of 145 counts after a row of 1 to 15 ticks against 63 inside a train of
+/// the same width), and on the proportional gain that one reading steps
+/// the duty across zero. The current loop does not take it: the command
+/// that follows is the one no reading gives, whatever the window read, and
+/// the window after it is taken as any other. Everything else keeps
+/// the reading: the held current, the tick flags and the overcurrent trip.
+/// A first read window after a pulse the bridge did put out is winding
+/// current still rising, and the loop takes it.
+#[test]
+fn the_first_reading_after_a_dropped_pulse_never_reaches_the_current_loop() {
+    const HIGH: u16 = 300;
+    const NO_TRIP: u16 = 2400;
+    let over = lift(true, HIGH, 100, NO_TRIP);
+    let zero = lift(true, 0, 100, NO_TRIP);
+    assert!((1..=15).contains(&over.before), "{}", over.before);
+    assert_eq!(over.before, zero.before);
+    // the reading is over the reference: taken, it reverses the drive
+    assert!(over.duty[0] > 0);
+    assert_eq!(over.duty[1], zero.duty[1], "the loop took the reading");
+    assert_eq!(over.duty[1], over.duty[0], "the command moved");
+    // the strict view of the same window
+    assert_eq!(over.i_tick_counts, HIGH as i16);
+    assert!(over.i_valid);
+    assert_eq!(over.faults, 0);
+    let trip = lift(true, HIGH, 100, HIGH - 1);
+    assert_eq!(trip.faults, faults::BIT_OVER_CURRENT);
+    // one reading, not the visit: the next window moves the loop
+    let next = lift(true, HIGH, 0, NO_TRIP);
+    assert_eq!(next.duty[1], over.duty[1]);
+    assert!(
+        over.duty[2] < next.duty[2],
+        "the second reading was not taken"
+    );
+    assert!(over.duty[2] > 0);
+
+    // a lift from a pulse under the floor that the bridge put out: the
+    // first read window's reading is taken
+    let put_out_high = lift(false, HIGH, 100, NO_TRIP);
+    let put_out_zero = lift(false, 0, 100, NO_TRIP);
+    assert!(
+        (31..40).contains(&put_out_high.before),
+        "{}",
+        put_out_high.before
+    );
+    assert!(put_out_high.duty[1] < put_out_zero.duty[1]);
+}
+
+/// Under the shunt floor no window reports, and the command is the
+/// reference through the winding's resistance on top of the Ke
+/// feed-forward: `r_q12 x i_ref`, nothing integrated. Fed a zero current
+/// there, the integrator moves by `ki x i_ref` a tick whatever the winding
+/// carries, so a reference of a few counts walks the command across the
+/// whole band and out its far edge (bench: a decelerating shaft asked for
+/// -38 counts went from +62 to -64 ticks in 10 ticks and read about -110
+/// there, driven in reverse), and a reference back at zero leaves the
+/// walked width standing. A reference whose volts clear the floor lifts
+/// over it on its first command, so the band cannot deadlock.
+#[test]
+fn the_command_never_integrates_under_the_shunt_floor() {
+    const FLOOR: u16 = 64;
+    // r_q12 2.0 vcounts per ccount x 10 counts = 20 vcounts of a 3000 rail
+    const HELD: u16 = 8;
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = -10;
+        t.calib.sense.i_window_min_ticks = FLOOR;
+    });
+    let mut k = kernel();
+    // a shaft at rest inside its friction: no window ever reads a current
+    let rest = frame(2000, BIAS);
+    to_first_command(&mut k, &sh, rest);
+    let (mut widest, mut narrowest) = (0, u16::MAX);
+    for _ in 0..1000 {
+        k.on_scan(rest, &sh);
+        assert!(k.fast.duty_q15 < 0, "the drive left the reference's side");
+        widest = widest.max(k.fast.ticks);
+        narrowest = narrowest.min(k.fast.ticks);
+    }
+    assert!(
+        widest <= HELD + 1,
+        "a reference of 10 counts walked the command to {widest} ticks"
+    );
+    assert!(narrowest >= HELD - 1, "{narrowest} ticks");
+
+    // back at zero nothing stands
+    let goal = |g: i16, k: &mut Kernel<FakeIo>| {
+        sh.table.with_mut(|t| t.control.lifecycle.goal_current = g);
+        run_to(k, &sh, rest, phase::CONTROL);
+        run_to(k, &sh, rest, phase::VELOCITY);
+        k.on_scan(rest, &sh);
+    };
+    goal(0, &mut k);
+    assert_eq!(k.fast.duty_q15, 0, "a zero reference kept a width");
+
+    // 2.0 x 100 counts = 200 vcounts = 80 ticks: over the floor at once
+    goal(100, &mut k);
+    assert!(k.fast.ticks >= FLOOR, "{} ticks", k.fast.ticks);
+    assert!(k.fast.duty_q15 > 0);
+}
+
+/// The duty the current loop commands on a tick with no reading: the
+/// reference through `r_q12` on top of the feed-forward, over the rail.
+fn blind_duty(k: &Kernel<FakeIo>, r_q12: i32) -> i16 {
+    let fast::Drive::Closed { u_ff_vc } = k.cmd.drive else {
+        panic!("not the current loop");
+    };
+    let u = q_mul(r_q12, k.cmd.i_ref_cc, 12) + u_ff_vc;
+    q_mul(u, k.cmd.vbus_recip_q15 as i32, 15) as i16
+}
+
+/// On a tick with no reading the command is the reference's volts through
+/// the winding on top of the Ke feed-forward, to the count, whatever the
+/// ticks before it commanded: the velocity loop moves the reference across
+/// its band on a still shaft and the command follows it tick for tick. The
+/// held current is that reference, with the tick flags still naming no
+/// reading.
+#[test]
+fn under_the_floor_the_command_is_the_reference_through_the_winding() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Velocity;
+        t.control.lifecycle.goal_velocity = 160;
+        // 2.0 x 40 counts + 0.0625 x 160 c/s = 90 vcounts = 36 ticks: the
+        // whole band sits under the 100-tick floor
+        t.config.limits.current_limit_counts = 40;
+    });
+    let mut k = kernel();
+    let rest = frame(2000, BIAS);
+    to_first_command(&mut k, &sh, rest);
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for _ in 0..4000 {
+        k.on_scan(rest, &sh);
+        assert_eq!(k.fast.duty_q15, blind_duty(&k, 8192));
+        assert!(k.fast.ticks < 100, "{} ticks", k.fast.ticks);
+        assert_eq!(k.fast.i_meas_last as i32, k.cmd.i_ref_cc);
+        lo = lo.min(k.cmd.i_ref_cc);
+        hi = hi.max(k.cmd.i_ref_cc);
+    }
+    assert_eq!(k.faults.mask(), 0);
+    assert!(hi - lo >= 20, "the reference stood still: {lo}..{hi}");
+    assert!(matches!(k.cmd.drive, fast::Drive::Closed { u_ff_vc: 10 }));
+    let held = k.fast.i_meas_last;
+    assert_ne!(held, 0);
+    k.on_scan(rest, &sh);
+    let t = tick_block(&sh);
+    assert_eq!(t.i_tick_counts, held);
+    assert_eq!(t.tick_flags & tick_flag::I_VALID, 0);
+}
+
+/// Under the floor the command's stall current is the reference, so the
+/// band holds no more than the floor's volts over the winding's resistance,
+/// the bound OpenLoop's base duty has there; a reference past it opens a
+/// window on its first command.
+#[test]
+fn the_band_under_the_floor_holds_at_most_the_floors_volts_over_r() {
+    const FLOOR: u16 = 64;
+    let rest = frame(2000, BIAS);
+    let mut held = 0;
+    for goal in (-120..=120).filter(|&g| g != 0) {
+        let sh = Shared::new();
+        seed(&sh);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.torque_enable = true;
+            t.control.lifecycle.mode = Mode::Current;
+            t.calib.sense.i_window_min_ticks = FLOOR;
+        });
+        let mut k = kernel();
+        ticks(&mut k, &sh, rest, 2 * DECIM_MED as u32);
+        sh.table
+            .with_mut(|t| t.control.lifecycle.goal_current = goal);
+        run_to(&mut k, &sh, rest, phase::CONTROL);
+        run_to(&mut k, &sh, rest, phase::VELOCITY);
+        k.on_scan(rest, &sh);
+        assert_eq!(k.cmd.i_ref_cc, goal as i32);
+        assert_eq!(k.fast.duty_q15, blind_duty(&k, 8192), "{goal}");
+        if k.fast.ticks >= FLOOR {
+            continue;
+        }
+        held = held.max(goal.unsigned_abs());
+        let width = k.fast.ticks;
+        for _ in 0..200 {
+            k.on_scan(rest, &sh);
+            assert_eq!(k.fast.ticks, width, "{goal}");
+        }
+    }
+    // 64 ticks of 1200 on a 3000 rail = 160 vcounts, 80 counts at 2.0
+    assert_eq!(held, 79);
+}
+
+/// The reference held under the floor is the loop's own command, not a
+/// reading: the overcurrent trip and the back-EMF sums take a reading or
+/// nothing. A held reference over the trip raises nothing and closes no
+/// back-EMF half, with the terminal taps reading the window all along;
+/// the same drive with the shunt's floor under it trips on its reading.
+#[test]
+fn the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum() {
+    let rig = |i_floor: u16| {
+        let sh = Shared::new();
+        seed(&sh);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.torque_enable = true;
+            t.control.lifecycle.mode = Mode::Current;
+            // 2.0 x 40 counts = 80 vcounts = 32 ticks
+            t.control.lifecycle.goal_current = 40;
+            t.config.limits.oc_trip_counts = 30;
+            t.config.limits.oc_trip_ticks = 1;
+            t.calib.sense.i_window_min_ticks = i_floor;
+            t.calib.sense.v_window_min_ticks = 20;
+        });
+        let mut k = kernel();
+        for _ in 0..400 {
+            k.on_scan(frame(2000, BIAS + 35), &sh);
+        }
+        (k, sh)
+    };
+    let (k, sh) = rig(100);
+    assert_eq!(k.fast.ticks, 32);
+    assert_eq!(k.fast.i_meas_last, 40);
+    let t = tick_block(&sh);
+    assert_eq!(t.i_tick_counts, 40);
+    assert_eq!(
+        t.tick_flags & (tick_flag::I_VALID | tick_flag::V_VALID),
+        tick_flag::V_VALID
+    );
+    assert_eq!(k.faults.mask(), 0);
+    // a closed half would read (32 x 2960 / 1200 - 2.0 x 35) x 16 c/s
+    let published = sh.table.with(|t| {
+        (
+            t.telemetry.estimates.omega_bemf_cps,
+            t.telemetry.mode.omega_hat_src,
+        )
+    });
+    assert_eq!(published, (0, 0));
+
+    let (k, _) = rig(20);
+    assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+}
+
+/// The held current is an i16: a reference past it, which only a current
+/// limit over the shunt's range allows, holds at the field's end instead
+/// of wrapping to the other sign.
+#[test]
+fn the_reference_held_under_the_floor_saturates_at_the_fields_width() {
+    let sh = Shared::new();
+    seed(&sh);
+    let mut k = kernel();
+    k.on_scan(frame(2000, BIAS), &sh);
+    k.cmd.drive = fast::Drive::Closed { u_ff_vc: 0 };
+    for (i_ref, held) in [(40_000, i16::MAX), (-40_000, i16::MIN), (-7, -7)] {
+        k.cmd.i_ref_cc = i_ref;
+        k.fast
+            .drive(&fast::Measured { i_meas: None }, &k.cfg, &k.cmd, &k.faults);
+        assert_eq!(k.fast.i_meas_last, held, "{i_ref}");
+    }
+}
+
+/// With no identified resistance the loop's own proportional gain stands
+/// in under the floor, so an unidentified winding still lifts over it; the
+/// choice is made where the configuration is taken, and a commit moves it.
+#[test]
+fn an_unidentified_winding_is_commanded_through_the_loops_own_gain() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = 40;
+        t.calib.motor.r_q12 = 0;
+        // 1.5 vcounts per count
+        t.config.loop_current.i_kp_q88 = 384;
+    });
+    let mut k = kernel();
+    let rest = frame(2000, BIAS);
+    to_first_command(&mut k, &sh, rest);
+    assert_eq!(k.cfg.r_loop_q12, 384 << 4);
+    // 1.5 x 40 counts = 60 vcounts = 24 ticks, and it stays there
+    for _ in 0..200 {
+        k.on_scan(rest, &sh);
+        assert_eq!(k.fast.duty_q15, blind_duty(&k, 384 << 4));
+        assert_eq!(k.fast.ticks, 24);
+    }
+    // an identified winding is the one commanded through: 1.0 x 40 counts
+    // = 40 vcounts = 16 ticks
+    write_config(&sh, |t| t.calib.motor.r_q12 = 4096);
+    ticks(&mut k, &sh, rest, 2 * DECIM_MED as u32);
+    assert_eq!(k.cfg.r_loop_q12, 4096);
+    assert_eq!(k.fast.duty_q15, blind_duty(&k, 4096));
+    assert_eq!(k.fast.ticks, 16);
+    write_config(&sh, |t| t.calib.motor.r_q12 = 0);
+    ticks(&mut k, &sh, rest, 2 * DECIM_MED as u32);
+    assert_eq!(k.cfg.r_loop_q12, 384 << 4);
+    assert_eq!(k.fast.ticks, 24);
+
+    // 1.5 x 200 counts = 300 vcounts = 120 ticks: over the floor at once
+    sh.table
+        .with_mut(|t| t.control.lifecycle.goal_current = 200);
+    run_to(&mut k, &sh, rest, phase::CONTROL);
+    run_to(&mut k, &sh, rest, phase::VELOCITY);
+    k.on_scan(rest, &sh);
+    assert_eq!(k.fast.ticks, 120);
+}
+
 /// The winding estimate's bench MG90 constant (the NTC on a board in room
 /// air) and the dev board's 10K/10K/3950 NTC reading 25.00 C at the rig's
 /// 2048 counts, on an OpenLoop hold.
@@ -1126,16 +1677,19 @@ const BASE_FAST_TICKS: u32 = 200 * SLOW;
 /// the held current to the integer EWMA's fixed point: 2501 from zero.
 const HEAT_SETTLE: u32 = 2600 * SLOW;
 
-/// Without an NTC curve the estimate reads its sentinel and nothing
-/// derates, however long the hold; with a curve and no gain it is the NTC
-/// alone.
+/// Without an NTC curve the estimate reads its sentinel, under the lowest
+/// cutoff a host can write over it, and nothing faults, however long the
+/// hold; with a curve and no gain it is the NTC alone.
 #[test]
 fn the_estimate_without_a_curve_reads_the_sentinel_and_without_a_gain_the_ntc() {
     use crate::estimator::thermal::flag;
     let sh = Shared::new();
     seed(&sh);
     seed_estimate(&sh);
-    write_config(&sh, |t| t.calib.thermal.ntc_k1_q88 = 0);
+    write_config(&sh, |t| {
+        t.calib.thermal.ntc_k1_q88 = 0;
+        t.config.thermal.cutoff_cc = i16::MIN + 1;
+    });
     let mut k = kernel();
     let hot = frame(2000, BIAS + 400);
     settle(&mut k, &sh, hot);
@@ -1143,9 +1697,11 @@ fn the_estimate_without_a_curve_reads_the_sentinel_and_without_a_gain_the_ntc() 
     let (t, flags, i_lim, _) = therm(&sh);
     assert_eq!((t, flags, i_lim), (i16::MIN, flag::UNSET, 1200));
     assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.fast.duty_q15, 8000, "the hold drives");
     write_config(&sh, |t| {
         t.calib.thermal.ntc_k1_q88 = 563;
         t.calib.thermal.th_rise_q016 = 0;
+        t.config.thermal.cutoff_cc = 10000;
     });
     ticks(&mut k, &sh, hot, BASE_FAST_TICKS);
     let (t, flags, i_lim, t_ntc) = therm(&sh);
@@ -1153,51 +1709,81 @@ fn the_estimate_without_a_curve_reads_the_sentinel_and_without_a_gain_the_ntc() 
     assert_eq!(k.faults.mask(), 0);
 }
 
-/// A dead NTC reads a rail: the seed latches the overtemperature fault on
-/// the boot tick, torque off as a servo boots, the estimate reads i16::MAX
-/// with the fault flag and the derate takes the ceiling to zero; the
-/// host's enable is an ack that clears the latch, and the next SLOW
-/// finish re-raises it while the rail stands, so the drive is back off
-/// within two SLOW periods.
-#[test]
-fn a_railed_ntc_faults_at_the_seed_and_relatches_after_an_ack() {
-    use crate::estimator::thermal::flag;
-    let sh = Shared::new();
-    seed(&sh);
-    seed_estimate(&sh);
-    sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
-    let mut k = kernel();
-    let dead = SensorFrame {
-        ntc_raw: 6,
-        ..frame(2000, BIAS)
-    };
-    k.on_scan(dead, &sh);
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP);
-    assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
-    ticks(&mut k, &sh, dead, 2 * SLOW);
-    let (t, flags, i_lim, _) = therm(&sh);
-    assert_eq!((t, flags, i_lim), (i16::MAX, flag::NTC_FAULT, 0));
-    sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
-    while k.phase != 0 {
-        k.on_scan(dead, &sh);
+/// `n` ticks of `f`, the bridge off on every one.
+fn never_drives(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame, n: u32) {
+    for at in 0..n {
+        k.on_scan(f, sh);
+        assert!(matches!(last_cmd(k), MotorCmd::Disabled), "tick {at}");
     }
-    k.on_scan(dead, &sh);
-    assert_eq!(k.faults.mask(), 0, "the enable acks the latch");
-    ticks(&mut k, &sh, dead, 2 * SLOW);
-    assert_eq!(
-        k.faults.mask(),
-        faults::BIT_OVER_TEMP,
-        "the rail re-latches"
-    );
-    assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
 }
 
-/// An NTC that fails mid-hold: the next finish reads i16::MAX, the derate
-/// takes the ceiling to zero and the fault latches.
+/// A failed NTC, a dead divider reading a rail or a curve reading outside
+/// the band: the seed latches the overtemperature fault on the boot tick,
+/// torque off as a servo boots, and the estimate reads i16::MAX with the
+/// fault flag. Nothing folds the ceiling, so the latch alone holds the
+/// bridge: the host's enable is an ack, the CONTROL phase that takes it
+/// raises the fault again on the estimate it already has, and the bridge
+/// stays off on every tick from boot, across the ack and through the
+/// finishes after it. Once the NTC reads again an ack clears and the hold
+/// drives.
 #[test]
-fn a_rail_mid_hold_derates_to_zero_on_the_next_finish() {
+fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
+    use crate::estimator::thermal::flag;
+    for (ntc_raw, k1_q88) in [(6, 563), (4090, 563), (1000, 563 * 8)] {
+        let sh = Shared::new();
+        seed(&sh);
+        seed_estimate(&sh);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.torque_enable = false;
+            t.calib.thermal.ntc_k1_q88 = k1_q88;
+        });
+        let mut k = kernel();
+        let dead = SensorFrame {
+            ntc_raw,
+            ..frame(2000, BIAS)
+        };
+        never_drives(&mut k, &sh, dead, 1);
+        assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "{ntc_raw}");
+        assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+        never_drives(&mut k, &sh, dead, 2 * SLOW);
+        let (t, flags, i_lim, _) = therm(&sh);
+        assert_eq!((t, flags, i_lim), (i16::MAX, flag::NTC_FAULT, 1200));
+        // the enable, taken at every phase of the SLOW block in turn
+        for offset in [0, 1, SLOW / 2, SLOW - 1] {
+            sh.table
+                .with_mut(|t| t.control.lifecycle.torque_enable = false);
+            never_drives(&mut k, &sh, dead, SLOW + offset);
+            sh.table
+                .with_mut(|t| t.control.lifecycle.torque_enable = true);
+            never_drives(&mut k, &sh, dead, 3 * SLOW);
+            assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "{ntc_raw}");
+            assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+        }
+        // the NTC back at 25.00 C on the right curve
+        write_config(&sh, |t| {
+            t.calib.thermal.ntc_k1_q88 = 563;
+            t.control.lifecycle.torque_enable = false;
+        });
+        let good = frame(2000, BIAS);
+        never_drives(&mut k, &sh, good, 2 * SLOW);
+        assert_eq!(therm(&sh).0, 2500);
+        assert_eq!(
+            k.faults.mask(),
+            faults::BIT_OVER_TEMP,
+            "latched until an ack"
+        );
+        sh.table
+            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        settle(&mut k, &sh, good);
+        assert_eq!(k.faults.mask(), 0);
+        assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
+    }
+}
+
+/// An NTC that fails mid-hold: the next finish reads i16::MAX and the
+/// fault latches, the bridge off with it.
+#[test]
+fn a_rail_mid_hold_latches_on_the_next_finish() {
     use crate::estimator::thermal::flag;
     let sh = Shared::new();
     seed(&sh);
@@ -1216,7 +1802,7 @@ fn a_rail_mid_hold_derates_to_zero_on_the_next_finish() {
     let (t, flags, i_lim, t_ntc) = therm(&sh);
     assert_eq!(
         (t, flags, i_lim, t_ntc),
-        (i16::MAX, flag::NTC_FAULT, 0, 2500)
+        (i16::MAX, flag::NTC_FAULT, 1200, 2500)
     );
     assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
@@ -1227,7 +1813,8 @@ fn a_rail_mid_hold_derates_to_zero_on_the_next_finish() {
 /// rise it produces, 177769 counts squared at 28.3 C over, and the estimate
 /// reads the NTC plus the rise on it: 2500 + (177769 x 1044 >> 16) = 5331.
 /// The cold square alone would read 5048; the copper 11 % warmer than
-/// cold adds the rest.
+/// cold adds the rest. Under the cutoff the estimate shapes nothing: the
+/// ceiling is the cap.
 #[test]
 fn the_estimate_reads_the_ntc_plus_the_rise_on_the_heat() {
     let sh = Shared::new();
@@ -1240,7 +1827,8 @@ fn the_estimate_reads_the_ntc_plus_the_rise_on_the_heat() {
     assert_eq!(k.fast.i_meas_last(), 400);
     let (t, flags, i_lim, t_ntc) = therm(&sh);
     assert_eq!((t, flags, t_ntc), (5331, 0, 2500));
-    assert_eq!(i_lim, 1200, "under the derate");
+    assert_eq!(i_lim, 1200, "under the cutoff");
+    assert_eq!(limit_flags(&sh), 0);
     assert_eq!(k.faults.mask(), 0);
 }
 
@@ -1274,27 +1862,19 @@ fn the_body_node_adds_its_gain_on_its_own_leak_and_a_zero_tau_turns_it_off() {
     assert_eq!((t, flags), (5331, 0));
 }
 
-/// Torque off: the held current drops to zero, the heat leaks on tau, and
-/// a derate taken on the hold lifts at rest instead of latching. The hot
-/// estimate (5331) derates the 1200-count cap to 1200 x (6500 - 5331) /
-/// 3000 = 467; five tau (1280 SLOW periods) leave 1177 counts squared of
-/// heat, 2518.
+/// Torque off: the held current drops to zero and the heat leaks on tau.
+/// Five tau (1280 SLOW periods) leave 1177 counts squared of the hot
+/// hold's heat, 2518.
 #[test]
-fn torque_off_lets_the_heat_leak_and_the_derate_lift() {
+fn torque_off_lets_the_heat_leak() {
     let sh = Shared::new();
     seed(&sh);
     seed_estimate(&sh);
-    write_config(&sh, |t| {
-        t.config.thermal.derate_start_cc = 3500;
-        t.config.thermal.cutoff_cc = 6500;
-    });
     let mut k = kernel();
     let hold = frame(2000, BIAS + 400);
     settle(&mut k, &sh, hold);
     ticks(&mut k, &sh, hold, HEAT_SETTLE);
-    let (t_hot, _, i_lim, _) = therm(&sh);
-    assert_eq!((t_hot, i_lim), (5331, 467));
-    assert_eq!(limit_flags(&sh), limits::flag::DERATE);
+    assert_eq!(therm(&sh).0, 5331);
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = false);
     ticks(&mut k, &sh, frame(2000, BIAS), 1280 * SLOW);
@@ -1302,6 +1882,79 @@ fn torque_off_lets_the_heat_leak_and_the_derate_lift() {
     assert_eq!((t, flags, t_ntc), (2518, 0, 2500));
     assert_eq!(i_lim, 1200);
     assert_eq!(k.faults.mask(), 0);
+}
+
+/// One thermal limit: a hold at the 1200-count cap heads for a fixed point
+/// far over the 90.00 C cutoff, and until the estimate reads the cutoff
+/// nothing takes current away: the ceiling is the cap and no term binds on
+/// every period. The 74th finish, 1.18 s in, reads 90.38 C after 89.51 C,
+/// latches the fault, and the bridge is off from that tick. The winding
+/// then cools with the fault standing: an ack while the estimate still
+/// reads the cutoff or more never drives, and once it reads less an ack
+/// clears and the hold drives again.
+#[test]
+fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
+    let sh = Shared::new();
+    seed(&sh);
+    seed_estimate(&sh);
+    write_config(&sh, |t| {
+        t.config.thermal.cutoff_cc = 9000;
+        // the collision trip off, its boot value: under the rig's
+        // 1200-count trip this hold on a still pot sets YIELD
+        t.config.limits.stall_tau_trip_counts = u16::MAX;
+    });
+    let mut k = kernel();
+    let hold = frame(2000, BIAS + 1200);
+    let mut finishes = 0u32;
+    let mut last_under = 0;
+    while k.faults.mask() == 0 {
+        ticks(&mut k, &sh, hold, SLOW);
+        finishes += 1;
+        assert!(finishes < 10_000, "never latched");
+        let (t, flags, i_lim, _) = therm(&sh);
+        if k.faults.mask() == 0 {
+            assert!(t < 9000 && t >= last_under, "{t}");
+            last_under = t;
+            assert_eq!((flags, i_lim), (0, 1200));
+            assert_eq!(limit_flags(&sh) & !limits::flag::CEILING, 0);
+            assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
+        }
+    }
+    let t_latch = therm(&sh).0;
+    assert_eq!((finishes, last_under, t_latch), (74, 8951, 9038));
+    assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP);
+    assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+    assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
+
+    // the bridge is off: the winding carries nothing and cools. An ack
+    // inside the period of the latch, the estimate still at the cutoff
+    let rest = frame(2000, BIAS);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    never_drives(&mut k, &sh, rest, DECIM_MED as u32);
+    assert!(therm(&sh).0 >= 9000);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+    never_drives(&mut k, &sh, rest, DECIM_MED as u32);
+    assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "the ack relatches");
+    assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+    for _ in 0..4 {
+        never_drives(&mut k, &sh, rest, SLOW);
+    }
+    assert!(therm(&sh).0 < 9000);
+    assert_eq!(
+        k.faults.mask(),
+        faults::BIT_OVER_TEMP,
+        "latched until an ack"
+    );
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    never_drives(&mut k, &sh, rest, SLOW);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+    settle(&mut k, &sh, rest);
+    assert_eq!(k.faults.mask(), 0);
+    assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
 }
 
 #[test]
@@ -1361,14 +2014,24 @@ fn published_bias(sh: &Shared) -> u16 {
     sh.table.with(|t| t.telemetry.refs.current_bias_counts)
 }
 
-/// Ticks for the bias tracker to settle a step to the count: 12 time
-/// constants.
-const BIAS_SETTLE_TICKS: u32 = 12 << bias::ALPHA_SHIFT;
+/// Control periods for the bias tracker to settle a step to the count: 12
+/// time constants, one sample a period.
+const BIAS_SETTLE_PERIODS: u32 = 12 << bias::ALPHA_SHIFT;
 
 fn ticks(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame, n: u32) {
     for _ in 0..n {
         k.on_scan(f, sh);
     }
+}
+
+/// `n` control periods of `f`.
+fn periods(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame, n: u32) {
+    ticks(k, sh, f, n * DECIM_MED as u32);
+}
+
+/// `n` SLOW periods of `f`.
+fn slow_periods(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame, n: u32) {
+    ticks(k, sh, f, n * SLOW);
 }
 
 /// A frame with no drive: both scans read `trough`.
@@ -1418,7 +2081,7 @@ fn trough_bias_tracks_only_inside_slow_drive_windows() {
     assert_eq!(published_bias(&sh), BIAS);
     // a partial Slow window: the trough is the brake phase, the tracker follows
     sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
-    ticks(&mut k, &sh, shifted(), BIAS_SETTLE_TICKS);
+    periods(&mut k, &sh, shifted(), BIAS_SETTLE_PERIODS);
     assert!(matches!(
         last_cmd(&k),
         MotorCmd::Drive {
@@ -1439,10 +2102,10 @@ fn drifting_trough_bias_leaves_i_meas_flat() {
         t.control.lifecycle.goal_duty = 8000;
     });
     let mut k = kernel();
-    // offset walks 40 counts at 1 count per 4096 ticks, 2 counts of lag
-    // at the 8192-tick time constant (the bench drift, 8 counts per
-    // degree C, would need a degree every 1.6 s); the true current is a
-    // constant 300 counts above it
+    // offset walks 40 counts at 1 count per 4096 ticks, 409.6 periods: 2.5
+    // counts of lag at the 1024-period time constant (the bench drift, 8
+    // counts per degree C, would need a degree every 1.6 s); the true
+    // current is a constant 300 counts above it
     let mut b = BIAS;
     for n in 0..40u32 << 12 {
         b = BIAS + (n >> 12) as u16;
@@ -1487,28 +2150,44 @@ fn bias_feed_ignores_the_current_floor() {
     assert_eq!(published_bias(&sh), BIAS);
     // 293 drive ticks leave 907: the tracker follows
     sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
-    ticks(&mut k, &sh, shifted(), BIAS_SETTLE_TICKS);
+    periods(&mut k, &sh, shifted(), BIAS_SETTLE_PERIODS);
     assert_eq!(published_bias(&sh), BIAS + 500);
 }
 
+/// The board warms with torque off and the bias follows the rest. The rest
+/// walks 200 counts down at 1 count per 1024 ticks, 102.4 control periods.
+/// A first-order tracker follows a ramp one time constant behind: 1024
+/// periods at 1 count per 102.4 periods is 10 counts of lag. The walk's
+/// whole-count steps put the lag half a count either side of that, 9.5
+/// just before a step and 10.5 just after, and the published zero rounds
+/// to the count, half a count more: settled, the lag reads 9 to 11, and
+/// never more on the way there.
 #[test]
 fn torque_off_bias_follows_a_drifting_rest() {
+    /// The tracker's time constant in ticks.
+    const TAU_TICKS: u32 = (1 << bias::ALPHA_SHIFT) * DECIM_MED as u32;
+    /// Ticks per count of the walk.
+    const WALK_SHIFT: u32 = 10;
+    const LAG: u16 = (TAU_TICKS >> WALK_SHIFT) as u16;
+    const _: () = assert!(LAG == 10);
     let sh = Shared::new();
     seed(&sh);
     let mut k = kernel();
-    // the board warms with torque off: the rest walks 200 counts down at
-    // 1 count per 1024 ticks, 8 counts of lag
-    for n in 0..200u32 << 10 {
-        let b = BIAS - (n >> 10) as u16;
+    for n in 0..200u32 << WALK_SHIFT {
+        let b = BIAS - (n >> WALK_SHIFT) as u16;
         k.on_scan(rest(b), &sh);
-        if n >= 1 << 10 {
+        if n >= 1 << WALK_SHIFT {
             let p = published_bias(&sh);
-            assert!(p >= b && p - b <= 9, "tick {n}: bias {p}, rest {b}");
+            assert!(p >= b && p - b <= LAG + 1, "tick {n}: bias {p}, rest {b}");
+            // 8 time constants in, the lag has settled to within the count
+            if n >= 8 * TAU_TICKS {
+                assert!(p - b >= LAG - 1, "tick {n}: bias {p}, rest {b}");
+            }
         }
     }
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     // never awake: no step learned, the bias is the rest itself
-    ticks(&mut k, &sh, rest(BIAS - 200), BIAS_SETTLE_TICKS);
+    periods(&mut k, &sh, rest(BIAS - 200), BIAS_SETTLE_PERIODS);
     assert_eq!(published_bias(&sh), BIAS - 200);
 }
 
@@ -1527,16 +2206,16 @@ fn the_awake_step_is_learned_and_rides_the_torque_off_drift() {
     ticks(&mut k, &sh, rest(BIAS), 1000);
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = true);
-    ticks(&mut k, &sh, rest(BIAS + 10), BIAS_SETTLE_TICKS);
+    periods(&mut k, &sh, rest(BIAS + 10), BIAS_SETTLE_PERIODS);
     assert!(matches!(last_cmd(&k), MotorCmd::Brake));
     assert_eq!(published_bias(&sh), BIAS + 10);
     // torque off past the stale window, then the board warms: the bias
     // keeps the step over the rest
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = false);
-    ticks(&mut k, &sh, rest(BIAS), bias::STALE_TICKS as u32);
+    slow_periods(&mut k, &sh, rest(BIAS), bias::STALE_PERIODS as u32);
     assert_eq!(published_bias(&sh), BIAS + 10);
-    ticks(&mut k, &sh, rest(BIAS - 200), BIAS_SETTLE_TICKS);
+    periods(&mut k, &sh, rest(BIAS - 200), BIAS_SETTLE_PERIODS);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     assert_eq!(published_bias(&sh), BIAS - 190);
     // awake again, coasting on a zero goal: the zero it reads is the one
@@ -1544,7 +2223,7 @@ fn the_awake_step_is_learned_and_rides_the_torque_off_drift() {
     write_config(&sh, |t| t.config.limits.openloop_zero_brake = false);
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = true);
-    for _ in 0..BIAS_SETTLE_TICKS {
+    for _ in 0..BIAS_SETTLE_PERIODS * DECIM_MED as u32 {
         k.on_scan(rest(BIAS - 190), &sh);
         assert_eq!(published_bias(&sh), BIAS - 190);
     }
@@ -1572,7 +2251,7 @@ fn a_draining_current_is_never_learned_as_zero() {
     let mut driven = slew;
     driven.current_trough = 4095;
     settle(&mut k, &sh, slew);
-    ticks(&mut k, &sh, driven, bias::STALE_TICKS as u32);
+    slow_periods(&mut k, &sh, driven, bias::STALE_PERIODS as u32);
     assert_eq!(published_bias(&sh), BIAS);
     // torque off, then the brake: the shunt still reads the drive through
     // the settle and none of it reaches the tracker; past it, the rest does
@@ -1590,17 +2269,121 @@ fn a_draining_current_is_never_learned_as_zero() {
         }
         ticks(&mut k, &sh, driven, fast::ZERO_SETTLE_TICKS as u32);
         assert_eq!(published_bias(&sh), BIAS);
-        ticks(&mut k, &sh, rest(BIAS), BIAS_SETTLE_TICKS);
+        periods(&mut k, &sh, rest(BIAS), BIAS_SETTLE_PERIODS);
         assert_eq!(published_bias(&sh), BIAS);
-        ticks(&mut k, &sh, rest(rest_counts), BIAS_SETTLE_TICKS);
+        periods(&mut k, &sh, rest(rest_counts), BIAS_SETTLE_PERIODS);
         assert_eq!(published_bias(&sh), rest_counts);
-        ticks(&mut k, &sh, rest(BIAS), BIAS_SETTLE_TICKS);
+        periods(&mut k, &sh, rest(BIAS), BIAS_SETTLE_PERIODS);
         sh.table.with_mut(|t| {
             t.control.lifecycle.torque_enable = true;
             t.control.lifecycle.goal_duty = i16::MAX;
         });
         settle(&mut k, &sh, slew);
     }
+}
+
+/// The tracker takes one sample a control period, on the PUBLISH tick, and
+/// none on the other nine phases, asleep and under drive alike: against a
+/// trough far from the zero every sample moves the zero in use by a count
+/// or more, so it steps on the PUBLISH ticks alone, by what one sample
+/// moves the tracker, and the same tick's publish carries it.
+#[test]
+fn the_zero_takes_one_sample_a_period_at_publish() {
+    const PERIODS: u32 = 5;
+    for (torque, zero) in [(false, bias::Zero::Asleep), (true, bias::Zero::Awake)] {
+        let sh = Shared::new();
+        seed(&sh);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.torque_enable = torque;
+            t.control.lifecycle.mode = Mode::OpenLoop;
+            t.control.lifecycle.goal_duty = 8000;
+        });
+        let mut k = kernel();
+        // the zero's own value until the bridge state has settled: torque
+        // off, or a Slow drive whose trough is a wide brake half
+        let near = frame(2000, BIAS + 300);
+        if torque {
+            settle(&mut k, &sh, near);
+        }
+        periods(&mut k, &sh, near, fast::ZERO_SETTLE_TICKS as u32);
+        assert_eq!(k.fast.bias_counts(), BIAS);
+        let mut far = near;
+        far.current_trough = BIAS - 1600;
+        let mut model = bias::BiasTracker::new();
+        model.seed(BIAS);
+        let mut samples = 0;
+        for tick in 0..PERIODS * DECIM_MED as u32 {
+            let next = k.phase;
+            let before = k.fast.bias_counts();
+            k.on_scan(far, &sh);
+            let after = k.fast.bias_counts();
+            if next == phase::PUBLISH {
+                samples += 1;
+                assert_ne!(after, before, "{zero:?} tick {tick}");
+                assert_eq!(
+                    after,
+                    model.update(zero, (far.current_trough as u32) << adc::ADC_Q4_SHIFT),
+                    "{zero:?} tick {tick}"
+                );
+                assert_eq!(published_bias(&sh), after, "{zero:?} tick {tick}");
+            } else {
+                assert_eq!(after, before, "{zero:?} tick {tick}");
+            }
+        }
+        assert_eq!(samples, PERIODS, "{zero:?}");
+        assert_eq!(drive_duty(&k).is_some(), torque);
+    }
+}
+
+/// An unfed zero ages one step a SLOW period, at the block's finish, and
+/// is stale after `STALE_PERIODS` of them. The brake feeds the awake zero,
+/// then torque goes off. Through the last SLOW period of the horizon the
+/// rest sits far off, so every sample moves the asleep zero by a count or
+/// more: the awake zero in use holds until the finish that ends the
+/// horizon and moves with the next sample.
+#[test]
+fn an_unfed_zero_is_stale_after_stale_periods_of_slow() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::OpenLoop;
+        t.control.lifecycle.goal_duty = 0;
+        t.config.limits.openloop_zero_brake = true;
+    });
+    let mut k = kernel();
+    // the last awake sample is the PUBLISH ahead of the CONTROL phase that
+    // reads torque off
+    periods(&mut k, &sh, rest(BIAS), 100);
+    assert!(matches!(last_cmd(&k), MotorCmd::Brake));
+    assert_eq!(k.phase, phase::CONTROL);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    // one tick of `f`; whether it ran the SLOW block's finish
+    let step = |k: &mut Kernel<FakeIo>, f: SensorFrame| {
+        let before = k.probe_tags();
+        k.on_scan(f, &sh);
+        Events::between(before, k.probe_tags()).finish
+    };
+    let mut aged = 0;
+    while aged < bias::STALE_PERIODS - 1 {
+        aged += step(&mut k, rest(BIAS)) as u8;
+    }
+    assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
+    let far = rest(BIAS - 1600);
+    let mut samples = 0;
+    loop {
+        samples += (k.phase == phase::PUBLISH) as u32;
+        let finish = step(&mut k, far);
+        assert_eq!(k.fast.bias_counts(), BIAS, "sample {samples}");
+        if finish {
+            break;
+        }
+    }
+    assert_eq!(samples, DECIM_SLOW as u32);
+    assert_eq!(k.phase, phase::PUBLISH);
+    k.on_scan(far, &sh);
+    assert!(k.fast.bias_counts() < BIAS, "{}", k.fast.bias_counts());
 }
 
 #[test]
@@ -1846,10 +2629,12 @@ fn ke_feedforward_rides_the_profile_never_an_estimate() {
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
-        // current PI inert: the duty IS the Ke feedforward
+        // current loop inert, no gain and no resistance to command the
+        // reference through under the floor: the duty IS the Ke feedforward
         t.config.loop_current.i_kp_q88 = 0;
         t.config.loop_current.i_ki_q412 = 0;
         t.config.loop_current.i_kaw_q412 = 0;
+        t.calib.motor.r_q12 = 0;
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 1600;
@@ -2179,7 +2964,9 @@ fn hold_stays_parked_under_pot_noise() {
     assert!(parked >= 36_000, "parked ticks {parked} of 40000");
 }
 
-/// A still pot at `raw` under a goal of `goal`: whether the loop parks.
+/// A still pot at `raw` under a goal of `goal`: whether the loop parks once
+/// the profile has landed, judged before the settle dwell can widen the
+/// gate.
 fn parks(sh: &Shared, raw: u16, goal: i32) -> bool {
     sh.table.with_mut(|t| {
         t.control.lifecycle.torque_enable = true;
@@ -2187,11 +2974,16 @@ fn parks(sh: &Shared, raw: u16, goal: i32) -> bool {
         t.config.loop_position.pos_deadband_counts = 12;
     });
     let mut k = kernel();
-    for _ in 0..10_000 {
+    let mut n = 0;
+    while !(k.medium.traj.theta_star_q16() == goal << 16 && k.medium.traj.omega_star_q16() == 0) {
+        k.on_scan(frame(raw, BIAS), sh);
+        n += 1;
+        assert!(n < 10_000, "the profile never landed");
+    }
+    for _ in 0..SETTLE_SCANS - SETTLE_SLACK {
         k.on_scan(frame(raw, BIAS), sh);
     }
     assert_eq!(k.faults.mask(), 0);
-    assert_eq!(k.medium.traj.theta_star_q16(), goal << 16, "profile landed");
     k.medium.hold
 }
 
@@ -2201,6 +2993,11 @@ fn parks(sh: &Shared, raw: u16, goal: i32) -> bool {
 fn hold_band_is_judged_in_raw_counts() {
     let sh = Shared::new();
     seed(&sh);
+    // the pot alone places the observer, so the band's edge is judged to
+    // the count: this rig's shaft never moves, and with a current gain the
+    // observer sits a fraction of a count off it while the loop pushes
+    // (under the window floor it is told the reference)
+    sh.table.with_mut(|t| t.calib.motor.b_i_q313 = 0);
     let mut k = [0i16; pos_lut::POINTS];
     for (n, c) in k.iter_mut().enumerate().take(141).skip(100) {
         *c = 10 * (n as i16 - 100);
@@ -2220,6 +3017,900 @@ fn hold_band_is_judged_in_raw_counts() {
     assert!(!parks(&sh, 1924, 1937));
     assert!(parks(&sh, 1924, 1912));
     assert!(!parks(&sh, 1924, 1911));
+}
+
+/// A non-trivial live table: local gain 26/16 over raw 1600..2240.
+fn ramp_lut() -> [i16; pos_lut::POINTS] {
+    let mut k = [0i16; pos_lut::POINTS];
+    for (n, c) in k.iter_mut().enumerate().take(141).skip(100) {
+        *c = 10 * (n as i16 - 100);
+    }
+    k
+}
+
+fn write_wide_map(sh: &Shared, map: [u8; adc::ADC_WIDE_SLOTS]) {
+    sh.table.with_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
+}
+
+/// The all-zero map is the reading without one, on the identity and on a
+/// live table, for every code the ADC can land.
+#[test]
+fn zero_wide_map_leaves_pos_q4_unchanged() {
+    let sh = Shared::new();
+    let k = ramp_lut();
+    sh.with_pos_lut_mut(|a| *a = k);
+    for raw in 0..=4095u16 {
+        assert_eq!(phases::pos_q4(&sh, false, raw), pos_lut::identity_q4(raw));
+        assert_eq!(
+            phases::pos_q4(&sh, true, raw),
+            pos_lut::interp_q4(raw, &k),
+            "raw {raw}"
+        );
+    }
+}
+
+/// A set slot adds at exactly its stuck code and nowhere else: its bare
+/// value on the identity, scaled by the interval's gain on a live table
+/// (2047 sits in the ramp's 26/16 interval).
+#[test]
+fn wide_slot_adds_at_its_stuck_code_only() {
+    let sh = Shared::new();
+    let k = ramp_lut();
+    sh.with_pos_lut_mut(|a| *a = k);
+    let mut map = [0u8; adc::ADC_WIDE_SLOTS];
+    map[3] = 88;
+    map[7] = 80;
+    map[15] = 255;
+    write_wide_map(&sh, map);
+    for raw in 0..=4095u16 {
+        let add = match raw {
+            1023 => 88,
+            2047 => 80,
+            4095 => 255,
+            _ => 0,
+        };
+        let i = pos_lut::index(raw);
+        let gain = pos_lut::band_gain_q4(k[i], k[i + 1]) as u32;
+        let scaled = ((add as u32 * gain) >> pos_lut::GRID_SHIFT) as u16;
+        assert_eq!(
+            phases::pos_q4(&sh, false, raw),
+            pos_lut::identity_q4(raw).wrapping_add(add),
+            "raw {raw}"
+        );
+        assert_eq!(
+            phases::pos_q4(&sh, true, raw),
+            pos_lut::interp_q4(raw, &k).wrapping_add(scaled),
+            "raw {raw}"
+        );
+    }
+    assert_eq!(
+        phases::pos_q4(&sh, true, 2047) - pos_lut::interp_q4(2047, &k),
+        80 * 26 / 16
+    );
+}
+
+/// A table with gain `16 + rise` (Q4) through raw 960..1120, across the
+/// stuck code 1023 and the interval above it.
+fn sloped_lut(rise: i16) -> [i16; pos_lut::POINTS] {
+    let mut k = [0i16; pos_lut::POINTS];
+    for (n, c) in k.iter_mut().enumerate().take(71).skip(60) {
+        *c = rise * (n as i16 - 60);
+    }
+    k
+}
+
+/// The wide-code step is raw counts ahead of the table: where the code's
+/// interval and the one above share a gain, on a live table it is the slot
+/// times that gain, truncated, and lands within one Q4 count of the table
+/// read at the corrected raw, steeper and shallower than unity alike.
+#[test]
+fn wide_step_scales_by_the_table_gain() {
+    let sh = Shared::new();
+    for (rise, gain) in [(8i16, 24u16), (-4, 12)] {
+        let k = sloped_lut(rise);
+        sh.with_pos_lut_mut(|a| *a = k);
+        let i = pos_lut::index(1023);
+        assert_eq!(pos_lut::band_gain_q4(k[i], k[i + 1]), gain);
+        assert_eq!(pos_lut::band_gain_q4(k[i + 1], k[i + 2]), gain);
+        for slot in [16u8, 80, 88, 255] {
+            let mut map = [0u8; adc::ADC_WIDE_SLOTS];
+            map[3] = slot;
+            write_wide_map(&sh, map);
+            let got = phases::pos_q4(&sh, true, 1023);
+            let base = pos_lut::interp_q4(1023, &k);
+            assert_eq!(
+                got - base,
+                (slot as u16 * gain) >> pos_lut::GRID_SHIFT,
+                "gain {gain} slot {slot}"
+            );
+            // the table at raw 1023 + slot / 16, interpolated inside the
+            // interval above
+            let at = (1023u32 << pos_lut::GRID_SHIFT) + slot as u32;
+            let r = (at >> pos_lut::GRID_SHIFT) as u16;
+            let f = (at & 15) as f64 / 16.0;
+            let (lo, hi) = (
+                pos_lut::interp_q4(r, &k) as f64,
+                pos_lut::interp_q4(r + 1, &k) as f64,
+            );
+            let want = lo + (hi - lo) * f;
+            assert!(
+                (got as f64 - want).abs() <= 1.0,
+                "gain {gain} slot {slot}: {got} vs {want}"
+            );
+            assert_eq!(phases::pos_q4(&sh, false, 1023), (1023 << 4) + slot as u16);
+        }
+    }
+}
+
+/// The table as a continuous function of raw counts, Q4, the identity
+/// past its last point.
+fn table_at_q4(k: &[i16; pos_lut::POINTS], raw: f64) -> f64 {
+    let j = ((raw / 16.0).floor() as usize).min(pos_lut::INTERVALS);
+    let c0 = k[j] as f64;
+    let c1 = k.get(j + 1).map_or(0.0, |&c| c as f64);
+    16.0 * (raw + c0 + (c1 - c0) * (raw - 16.0 * j as f64) / 16.0)
+}
+
+/// A stuck code is the last of its interval, so a slot of a count or more
+/// puts the band's middle in the interval above: the reading is the table
+/// at raw + slot / 16, floored to a Q4 count, whatever the two intervals'
+/// gains. The cases: a steeper interval above (2047, gains 20 and 23),
+/// a shallower one (3071, 24 and 12), an own gain under the hold band's
+/// clamp (1023, gain 4 below 28) and the top code, past the last point.
+#[test]
+fn wide_step_reads_the_table_where_the_band_lies() {
+    let sh = Shared::new();
+    let mut k = [0i16; pos_lut::POINTS];
+    for (n, c) in [
+        (128, 4),
+        (129, 11),
+        (192, 8),
+        (193, 4),
+        (64, -12),
+        (255, -3),
+    ] {
+        k[n] = c;
+    }
+    sh.with_pos_lut_mut(|a| *a = k);
+    for raw in [2047u16, 3071, 1023, 4095] {
+        for slot in [88u8, 1, 8, 15, 16, 17, 40, 99, 160, 255] {
+            let mut map = [0u8; adc::ADC_WIDE_SLOTS];
+            map[adc::wide_slot(raw)] = slot;
+            write_wide_map(&sh, map);
+            let want = table_at_q4(&k, raw as f64 + slot as f64 / 16.0).floor() as u32 as u16;
+            assert_eq!(
+                phases::pos_q4(&sh, true, raw),
+                want,
+                "raw {raw} slot {slot}"
+            );
+            assert_eq!(
+                phases::pos_q4(&sh, false, raw),
+                pos_lut::identity_q4(raw).wrapping_add(slot as u16),
+                "raw {raw} slot {slot}"
+            );
+        }
+    }
+}
+
+/// A COMMIT of all-zero points over a LIVE table puts the kernel on the
+/// identity: the flag, every code's reading and the hold band's gain are
+/// what a boot on the stored points gives, under a full wide map.
+#[test]
+fn zero_table_commit_reads_the_pot_as_a_boot_does() {
+    use crate::regions::control::addr::pos_lut::{POS_LUT_CMD, POS_LUT_PAGE};
+    let sh = Shared::new();
+    sh.with_pos_lut_mut(|a| *a = ramp_lut());
+    let mut map = [0u8; adc::ADC_WIDE_SLOTS];
+    for (s, m) in map.iter_mut().enumerate() {
+        *m = 1 + 16 * s as u8;
+    }
+    write_wide_map(&sh, map);
+    sh.table
+        .with_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::LIVE);
+    assert!(phases::Control::read(&sh).lut_live);
+
+    for page in 0..pos_lut::PAGES as u8 {
+        sh.table.with_mut(|t| {
+            t.control.pos_lut.pos_lut_page = page;
+            t.control.pos_lut.pos_lut_cmd = pos_lut::cmd::STORE;
+            t.control.pos_lut.pos_lut_points = [0; pos_lut::PAGE_POINTS];
+        });
+        sh.pos_lut_after_commit(POS_LUT_PAGE, 2 + 2 * pos_lut::PAGE_POINTS as u16);
+    }
+    sh.table
+        .with_mut(|t| t.control.pos_lut.pos_lut_cmd = pos_lut::cmd::COMMIT);
+    sh.pos_lut_after_commit(POS_LUT_CMD, 1);
+    assert!(sh.data_job_service());
+
+    let booted = crate::persist::rebooted(&sh);
+    let (ctl, boot) = (phases::Control::read(&sh), phases::Control::read(&booted));
+    assert!(!boot.lut_live);
+    assert_eq!(ctl.lut_live, boot.lut_live);
+    for raw in 0..=4095u16 {
+        assert_eq!(
+            phases::pos_q4_band_gain(&sh, ctl.lut_live, raw),
+            phases::pos_q4_band_gain(&booted, boot.lut_live, raw),
+            "raw {raw}"
+        );
+    }
+}
+
+/// The observer innovates on the same measurement `pos_q4` gives: seeded
+/// at `pos_q4(raw)` with no model, one observer step on `raw` leaves the
+/// estimate where it was, for every code, the table live and a full map.
+#[test]
+fn observer_measures_what_pos_q4_reads() {
+    let sh = Shared::new();
+    let lut = ramp_lut();
+    sh.with_pos_lut_mut(|a| *a = lut);
+    let mut map = [0u8; adc::ADC_WIDE_SLOTS];
+    for (s, m) in map.iter_mut().enumerate() {
+        *m = 1 + 16 * s as u8;
+    }
+    write_wide_map(&sh, map);
+    sh.table.with_mut(|t| {
+        t.config.fusion.l1_q016 = 1 << 14;
+        t.config.fusion.l2_q88 = 1 << 8;
+        t.control.pos_lut.pos_lut_state = pos_lut::state::LIVE;
+    });
+    let mut k = kernel();
+    for _ in 0..4 * DECIM_MED as u32 {
+        k.on_scan(frame(2000, BIAS), &sh);
+    }
+    for live in [true, false] {
+        if !live {
+            sh.table
+                .with_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::IDENTITY);
+            for _ in 0..4 * DECIM_MED as u32 {
+                k.on_scan(frame(2000, BIAS), &sh);
+            }
+        }
+        for raw in 0..=4095u16 {
+            let pos = phases::pos_q4(&sh, live, raw);
+            k.medium.fusion.seed(pos);
+            k.medium.observe(raw, &k.cfg, &sh, &mut k.fast);
+            assert_eq!(
+                k.medium.fusion.theta_q16(),
+                FusionObs::seed_theta_q16(pos),
+                "live {live} raw {raw}"
+            );
+            assert_eq!(k.medium.fusion.omega_q16(), 0, "live {live} raw {raw}");
+        }
+    }
+}
+
+/// What a held OpenLoop drive publishes from `f` under `map`: the held
+/// current, the differential, the rail and the NTC temperature. The raw
+/// fields of the tick block are `f`'s own codes.
+fn wide_drive_reads(map: [u8; adc::ADC_WIDE_SLOTS], f: SensorFrame) -> (i16, i16, u16, i16) {
+    let sh = Shared::new();
+    seed(&sh);
+    seed_estimate(&sh);
+    write_config(&sh, |t| t.calib.thermal.th_rise_q016 = 0);
+    write_wide_map(&sh, map);
+    let mut k = kernel();
+    settle(&mut k, &sh, f);
+    ticks(&mut k, &sh, f, BASE_FAST_TICKS);
+    assert_eq!(k.faults.mask(), 0);
+    let t = tick_block(&sh);
+    let both = tick_flag::I_VALID | tick_flag::V_VALID;
+    assert_eq!(t.tick_flags & both, both);
+    assert_eq!(
+        (t.current_raw, t.vmotor_a, t.vmotor_b, t.vbus_raw, t.ntc_raw),
+        (f.current, f.vmotor_a, f.vmotor_b, f.vbus_raw, f.ntc_raw)
+    );
+    (
+        t.i_tick_counts,
+        t.vdiff_counts,
+        sh.table.with(|t| t.telemetry.estimates.vbus_counts),
+        therm(&sh).3,
+    )
+}
+
+/// Every channel reads a wide code as the middle of its band: the crest
+/// shunt, each tap, the rail and the NTC, each stuck on a wide code under
+/// its slot, publish what the code that many counts up publishes without
+/// a map. The raw fields stay raw.
+#[test]
+fn a_wide_code_reads_mid_band_on_every_channel() {
+    const MID: u16 = 10;
+    const MID_LOW: u16 = 6;
+    let stuck = SensorFrame {
+        current: 0x8ff,
+        vmotor_a: 0xbff,
+        vmotor_b: 0x0ff,
+        vbus_raw: 0xaff,
+        ntc_raw: 0x7ff,
+        ..frame(2000, BIAS)
+    };
+    let mid = SensorFrame {
+        current: stuck.current + MID,
+        vmotor_a: stuck.vmotor_a + MID,
+        vmotor_b: stuck.vmotor_b + MID_LOW,
+        vbus_raw: stuck.vbus_raw + MID,
+        ntc_raw: stuck.ntc_raw + MID,
+        ..stuck
+    };
+    let none = [0u8; adc::ADC_WIDE_SLOTS];
+    let want = wide_drive_reads(none, mid);
+    // the bare stuck codes read apart on every channel: the pin can fail
+    let bare = wide_drive_reads(none, stuck);
+    assert!(bare.0 != want.0 && bare.1 != want.1 && bare.2 != want.2 && bare.3 != want.3);
+    let mut map = [(MID << 4) as u8; adc::ADC_WIDE_SLOTS];
+    map[adc::wide_slot(stuck.vmotor_b)] = (MID_LOW << 4) as u8;
+    assert_eq!(wide_drive_reads(map, stuck), want);
+}
+
+/// The shunt zero stuck on a wide code is tracked at the middle of its
+/// band.
+#[test]
+fn a_wide_zero_is_tracked_mid_band() {
+    let sh = Shared::new();
+    seed(&sh);
+    let mut map = [0u8; adc::ADC_WIDE_SLOTS];
+    map[7] = 160;
+    write_wide_map(&sh, map);
+    let mut k = kernel();
+    // 12 time constants at either feed rate, a tick or a period
+    ticks(&mut k, &sh, rest(0x7ff), 200_000);
+    assert_eq!(published_bias(&sh), 0x7ff + 10);
+}
+
+/// What a torque-off servo publishes with the trough shunt, the rail and
+/// the NTC all on `code` under `map`, after `n` ticks: the zero in use,
+/// the rail and the NTC temperature. The zero boots at `code`, so only a
+/// slot moves it. The raw fields of the tick block are the codes.
+fn rest_reads(map: [u8; adc::ADC_WIDE_SLOTS], code: u16, n: u32) -> (u16, u16, i16) {
+    let sh = Shared::new();
+    seed(&sh);
+    seed_estimate(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = false;
+        t.telemetry.refs.current_bias_counts = code;
+    });
+    write_wide_map(&sh, map);
+    let mut k = kernel();
+    let f = SensorFrame {
+        vbus_raw: code,
+        ntc_raw: code,
+        ..rest(code)
+    };
+    ticks(&mut k, &sh, f, n);
+    assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
+    let t = tick_block(&sh);
+    assert_eq!(
+        (t.current_trough, t.vbus_raw, t.ntc_raw),
+        (code, code, code)
+    );
+    (
+        published_bias(&sh),
+        sh.table.with(|t| t.telemetry.estimates.vbus_counts),
+        therm(&sh).3,
+    )
+}
+
+/// The slower consumers on every wide code, torque off: the shunt zero,
+/// the rail and the NTC. Under an all-zero map each reads its code raw,
+/// the wide codes and their neighbors alike. Under a map each reads a
+/// wide code as the code its slot's whole counts up reads without one,
+/// and the neighbors of a wide code as before: the slot adds at its stuck
+/// code and nowhere else.
+#[test]
+fn the_zero_the_rail_and_the_ntc_read_every_wide_code_mid_band() {
+    const NONE: [u8; adc::ADC_WIDE_SLOTS] = [0; adc::ADC_WIDE_SLOTS];
+    // a boot, a SLOW due and its finish: nothing left to move without a
+    // slot
+    const SHORT: u32 = 2 * SLOW;
+    // 8 time constants of the zero carry it a slot of 15 counts to the
+    // count
+    const LONG: u32 = (8 << bias::ALPHA_SHIFT) * DECIM_MED as u32;
+    // a slot of its own on every wide code, whole counts
+    let counts = |k: usize| (k % 15 + 1) as u16;
+    let map: [u8; adc::ADC_WIDE_SLOTS] = core::array::from_fn(|k| (counts(k) << 4) as u8);
+    for k in 0..adc::ADC_WIDE_SLOTS {
+        let code = ((k as u16) << adc::ADC_WIDE_SHIFT) | adc::ADC_WIDE_MASK;
+        let up = code + counts(k);
+        for near in [code - 1, code, code + 1, up] {
+            let raw = rest_reads(NONE, near, SHORT);
+            let rail = q_mul(near as i32, VBUS_SCALE_Q15 as i32, 15) as u16;
+            assert_eq!((raw.0, raw.1), (near, rail), "no map, code {near}");
+            if near != code {
+                assert_eq!(rest_reads(map, near, SHORT), raw, "map, code {near}");
+            }
+        }
+        let mid = rest_reads(map, code, LONG);
+        assert_eq!(mid, rest_reads(NONE, up, SHORT), "map, wide code {code}");
+        assert_eq!(mid.0, up, "map, wide code {code}");
+        // the code alone reads apart on the zero and the rail: the pin can
+        // fail
+        let bare = rest_reads(NONE, code, SHORT);
+        assert!(bare.0 != mid.0 && bare.1 != mid.1, "wide code {code}");
+    }
+}
+
+/// The ten raw fields of a tick block, as the frame carries them.
+fn raw_fields(t: &TelemetryTick) -> [u16; 10] {
+    [
+        t.pos,
+        t.vref_raw,
+        t.vbus_raw,
+        t.ntc_raw,
+        t.current_raw,
+        t.vmotor_a,
+        t.vmotor_b,
+        t.current_trough,
+        t.vmotor_a_trough,
+        t.vmotor_b_trough,
+    ]
+}
+
+/// Raw stays raw: with every channel parked on a wide code under a full
+/// map, the raw fields of the tick block and of the row the TEL stream
+/// takes are the converter's codes on every tick, as they are under no
+/// map, through the fast ticks, every medium phase and both SLOW stages.
+/// The derived fields beside them move with the map.
+#[test]
+fn a_written_map_leaves_every_raw_field_alone() {
+    let f = SensorFrame {
+        pos: 0x7ff,
+        current_trough: 0x7ff,
+        current: 0x8ff,
+        vmotor_a: 0xbff,
+        vmotor_b: 0x0ff,
+        vbus_raw: 0xaff,
+        ntc_raw: 0x7ff,
+        vref_raw: 0x5ff,
+        vmotor_a_trough: 0xbff,
+        vmotor_b_trough: 0x0ff,
+    };
+    let codes = [
+        f.pos,
+        f.vref_raw,
+        f.vbus_raw,
+        f.ntc_raw,
+        f.current,
+        f.vmotor_a,
+        f.vmotor_b,
+        f.current_trough,
+        f.vmotor_a_trough,
+        f.vmotor_b_trough,
+    ];
+    assert!(
+        codes
+            .iter()
+            .all(|c| c & adc::ADC_WIDE_MASK == adc::ADC_WIDE_MASK)
+    );
+    // ten counts on every wide code, six on the low tap's
+    let mut full = [0xa0u8; adc::ADC_WIDE_SLOTS];
+    full[adc::wide_slot(f.vmotor_b)] = 0x60;
+    let derived = [[0u8; adc::ADC_WIDE_SLOTS], full].map(|map| {
+        let sh = Shared::new();
+        seed(&sh);
+        seed_estimate(&sh);
+        sh.table
+            .with_mut(|t| t.telemetry.refs.current_bias_counts = f.current_trough);
+        write_wide_map(&sh, map);
+        let mut k = Kernel::with_tel(
+            FakeIo {
+                sensors: FakeSensors,
+                motor: FakeMotor { last: None },
+            },
+            RecTel::new(&sh),
+            TIMING,
+        );
+        settle(&mut k, &sh, f);
+        for tick in 0..2 * SLOW {
+            k.tel.rows.clear();
+            k.on_scan(f, &sh);
+            assert_eq!(raw_fields(&k.tel.rows[0]), codes, "row, tick {tick}");
+            assert_eq!(raw_fields(&tick_block(&sh)), codes, "block, tick {tick}");
+        }
+        assert_eq!(k.faults.mask(), 0);
+        let t = tick_block(&sh);
+        (
+            t.i_tick_counts,
+            t.vdiff_counts,
+            sh.table.with(|t| t.telemetry.estimates.vbus_counts),
+            therm(&sh).3,
+        )
+    });
+    let (none, full) = (derived[0], derived[1]);
+    assert!(
+        none.0 != full.0 && none.1 != full.1 && none.2 != full.2 && none.3 != full.3,
+        "{none:?} {full:?}"
+    );
+}
+
+/// The overcurrent trip compares the corrected current, either way. A
+/// crest sample on a wide code under the trip without its slot and over
+/// it with: no trip without the map, a trip with. A zero on a wide code
+/// that reads the current over the trip without its slot and under it
+/// with: a trip without the map, none with.
+#[test]
+fn the_trip_compares_the_corrected_current() {
+    const TRIP: u16 = 1030;
+    const SLOT: u16 = 10;
+    // a held OpenLoop drive on a calm current until the zero has settled
+    // on `zero` read under `map`, then `hot` on the crest; the fault mask
+    // and the held current
+    let run = |map: [u8; adc::ADC_WIDE_SLOTS], zero: u16, hot: u16| {
+        let sh = Shared::new();
+        seed(&sh);
+        seed_estimate(&sh);
+        write_config(&sh, |t| t.config.limits.oc_trip_counts = TRIP);
+        sh.table
+            .with_mut(|t| t.telemetry.refs.current_bias_counts = zero);
+        write_wide_map(&sh, map);
+        let mut k = kernel();
+        let mut f = frame(2000, zero + 40);
+        f.current_trough = zero;
+        settle(&mut k, &sh, f);
+        periods(&mut k, &sh, f, BIAS_SETTLE_PERIODS);
+        assert_eq!(k.faults.mask(), 0);
+        f.current = hot;
+        ticks(&mut k, &sh, f, 50);
+        (k.faults.mask(), tick_block(&sh).i_tick_counts)
+    };
+    let none = [0u8; adc::ADC_WIDE_SLOTS];
+    let slot_at = |code: u16| {
+        let mut map = none;
+        map[adc::wide_slot(code)] = (SLOT << 4) as u8;
+        map
+    };
+    // the crest on 0xbff over a zero of 2048: 1023 counts, 1033 with the
+    // slot
+    assert_eq!(run(none, BIAS, 0xbff), (0, TRIP as i16 - 7));
+    let (mask, _) = run(slot_at(0xbff), BIAS, 0xbff);
+    assert_eq!(mask, faults::BIT_OVER_CURRENT);
+    // the zero on 0x7ff, the crest 1033 counts over it: 1023 with the
+    // zero's slot
+    let hot = 0x7ff + TRIP + 3;
+    assert!(hot & adc::ADC_WIDE_MASK != adc::ADC_WIDE_MASK);
+    let (mask, _) = run(none, 0x7ff, hot);
+    assert_eq!(mask, faults::BIT_OVER_CURRENT);
+    assert_eq!(run(slot_at(0x7ff), 0x7ff, hot), (0, TRIP as i16 - 7));
+}
+
+/// The settle dwell in fast ticks.
+const SETTLE_SCANS: u32 = phases::loops::position::HOLD_SETTLE_TICKS as u32 * DECIM_MED as u32;
+
+/// A still pot at 1924 under a goal of 1924 and a 12-count band, scanned
+/// until the loop parks and then `after` more ticks.
+fn parked_for(sh: &Shared, after: u32) -> Kernel<FakeIo> {
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.goal_position = 1924;
+        t.config.loop_position.pos_deadband_counts = 12;
+    });
+    let mut k = kernel();
+    let mut n = 0;
+    while !k.medium.hold {
+        k.on_scan(frame(1924, BIAS), sh);
+        n += 1;
+        assert!(n < 10_000, "never parked at zero error");
+    }
+    for _ in 0..after {
+        k.on_scan(frame(1924, BIAS), sh);
+        assert!(k.medium.hold, "woke at zero error");
+    }
+    k
+}
+
+/// Whether the pot still at `raw` wakes the park within 2000 ticks.
+fn wakes(k: &mut Kernel<FakeIo>, sh: &Shared, raw: u16) -> bool {
+    for _ in 0..2_000 {
+        k.on_scan(frame(raw, BIAS), sh);
+        if !k.medium.hold {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn a_settled_hold_stays_parked_under_noise_past_the_band() {
+    let sh = Shared::new();
+    seed(&sh);
+    let mut k = parked_for(&sh, 2 * SETTLE_SCANS);
+    // the pot then sits 1.5x the band off, +-1 count of noise
+    let mut rng: u32 = 0xdead_beef;
+    for n in 0..20_000 {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let raw = (1942 + ((rng >> 24) as i32 % 3) - 1) as u16;
+        k.on_scan(frame(raw, BIAS), &sh);
+        assert!(k.medium.hold, "woke at tick {n}, pot {raw}");
+    }
+    assert_eq!(k.faults.mask(), 0);
+}
+
+/// Torque on under a goal of 1924 and a 12-count band, the pot read by
+/// `pot` on every scan, until the profile has landed.
+fn landed(sh: &Shared, pot: &mut impl FnMut() -> u16) -> Kernel<FakeIo> {
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.goal_position = 1924;
+        t.config.loop_position.pos_deadband_counts = 12;
+    });
+    let mut k = kernel();
+    let mut n = 0;
+    while !(k.medium.traj.theta_star_q16() == 1924 << 16 && k.medium.traj.omega_star_q16() == 0) {
+        k.on_scan(frame(pot(), BIAS), sh);
+        n += 1;
+        assert!(n < 10_000, "the profile never landed");
+    }
+    k
+}
+
+/// Medium ticks of slack either side of the dwell for the phase the
+/// landing falls on.
+const SETTLE_SLACK: u32 = 2 * DECIM_MED as u32;
+
+#[test]
+fn a_still_pot_past_the_band_parks_once_the_dwell_has_passed() {
+    let sh = Shared::new();
+    seed(&sh);
+    // 1.5x the band off the goal
+    let mut k = landed(&sh, &mut || 1942);
+    for n in 0..SETTLE_SCANS - SETTLE_SLACK {
+        k.on_scan(frame(1942, BIAS), &sh);
+        assert!(!k.medium.hold, "parked before the dwell, tick {n}");
+    }
+    for _ in 0..2 * SETTLE_SLACK {
+        k.on_scan(frame(1942, BIAS), &sh);
+    }
+    for n in 0..20_000 {
+        k.on_scan(frame(1942, BIAS), &sh);
+        assert!(k.medium.hold, "woke after the dwell, tick {n}");
+    }
+    assert_eq!(k.faults.mask(), 0);
+}
+
+#[test]
+fn a_hold_on_the_band_edge_settles_through_its_wakes() {
+    let sh = Shared::new();
+    seed(&sh);
+    // one count past the band, +-1 count of noise: it parks only on dips
+    let mut rng: u32 = 0xdead_beef;
+    let mut pot = || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (1937 + ((rng >> 24) as i32 % 3) - 1) as u16
+    };
+    let mut k = landed(&sh, &mut pot);
+    for _ in 0..SETTLE_SCANS + SETTLE_SLACK {
+        k.on_scan(frame(pot(), BIAS), &sh);
+    }
+    for n in 0..20_000 {
+        let raw = pot();
+        k.on_scan(frame(raw, BIAS), &sh);
+        assert!(k.medium.hold, "woke after the dwell, tick {n}, pot {raw}");
+    }
+    assert_eq!(k.faults.mask(), 0);
+}
+
+#[test]
+fn a_settled_hold_wakes_past_two_bands() {
+    let sh = Shared::new();
+    seed(&sh);
+    let mut k = parked_for(&sh, 2 * SETTLE_SCANS);
+    assert!(wakes(&mut k, &sh, 1954), "parked at 2.5x the band");
+    assert_eq!(k.faults.mask(), 0);
+}
+
+#[test]
+fn a_goal_write_unsettles_the_hold() {
+    let sh = Shared::new();
+    seed(&sh);
+    let mut k = parked_for(&sh, 2 * SETTLE_SCANS);
+    // a 6-count move lands with the still pot inside the band: a new park
+    sh.table
+        .with_mut(|t| t.control.lifecycle.goal_position = 1930);
+    let mut n = 0;
+    while !(k.medium.hold && k.medium.traj.theta_star_q16() == 1930 << 16) {
+        k.on_scan(frame(1924, BIAS), &sh);
+        n += 1;
+        assert!(n < 10_000, "the move never landed in a park");
+    }
+    // right after the landing, 1.5x the band off the new goal
+    assert!(wakes(&mut k, &sh, 1912), "the new park started settled");
+    assert_eq!(k.faults.mask(), 0);
+}
+
+/// A servo at rest moves only when asked: torque on with the goal on the
+/// present position parks at once. The host writes the goal as it reads
+/// the position, the published estimate rounded to the count, so the goal
+/// sits inside the band of the shaft whatever one pot sample says.
+#[test]
+fn torque_on_at_rest_on_the_goal_drives_nothing() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table
+        .with_mut(|t| t.config.loop_position.pos_deadband_counts = 4);
+    let mut k = kernel();
+    // a still shaft under +-2 counts of pot noise, half the band
+    let mut rng: u32 = 0xdead_beef;
+    let mut pot = move || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (2000 + ((rng >> 24) as i32 % 5) - 2) as u16
+    };
+    for enable in 0..32 {
+        sh.table
+            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        for _ in 0..2_000 {
+            k.on_scan(frame(pot(), BIAS), &sh);
+        }
+        let goal = sh
+            .table
+            .with(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.goal_position = goal;
+            t.control.lifecycle.torque_enable = true;
+        });
+        for n in 0..8_000u32 {
+            k.on_scan(frame(pot(), BIAS), &sh);
+            let width = match last_cmd(&k) {
+                MotorCmd::Drive { ticks, .. } => ticks,
+                _ => 0,
+            };
+            assert_eq!(width, 0, "enable {enable}, goal {goal}: drove at tick {n}");
+            assert_eq!(
+                k.medium.i_ref_cc, 0,
+                "enable {enable}, goal {goal}: current asked at tick {n}"
+            );
+            // the edge lands on the next CONTROL phase, the park on that
+            // period's TRAJECTORY phase
+            if n >= 2 * DECIM_MED as u32 {
+                assert!(
+                    k.medium.hold,
+                    "enable {enable}, goal {goal}: not parked at tick {n}"
+                );
+            }
+        }
+        assert_eq!(k.faults.mask(), 0);
+    }
+}
+
+/// One pot sample is no measure of a shaft at rest: the edge tick's sample
+/// sits 3 counts off the still shaft, either side, and torque on with the
+/// goal on the estimate still parks at once without a drive.
+#[test]
+fn torque_on_at_rest_ignores_a_stray_edge_sample() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table
+        .with_mut(|t| t.config.loop_position.pos_deadband_counts = 4);
+    let mut k = kernel();
+    let mut rng: u32 = 0xdead_beef;
+    let mut pot = move || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (2000 + ((rng >> 24) as i32 % 5) - 2) as u16
+    };
+    for enable in 0..32 {
+        sh.table
+            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        for _ in 0..2_000 {
+            k.on_scan(frame(pot(), BIAS), &sh);
+        }
+        let goal = sh
+            .table
+            .with(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.goal_position = goal;
+            t.control.lifecycle.torque_enable = true;
+        });
+        while k.phase != phase::CONTROL {
+            k.on_scan(frame(pot(), BIAS), &sh);
+        }
+        let stray = if enable % 2 == 0 { 3 } else { -3 };
+        k.on_scan(frame((pot() as i32 + stray) as u16, BIAS), &sh);
+        assert_eq!(k.medium.traj.theta_star_q16(), goal << 16);
+        for n in 0..8_000u32 {
+            k.on_scan(frame(pot(), BIAS), &sh);
+            let width = match last_cmd(&k) {
+                MotorCmd::Drive { ticks, .. } => ticks,
+                _ => 0,
+            };
+            assert_eq!(width, 0, "enable {enable}, goal {goal}: drove at tick {n}");
+            assert_eq!(
+                k.medium.i_ref_cc, 0,
+                "enable {enable}, goal {goal}: current asked at tick {n}"
+            );
+            // the park lands on the edge period's TRAJECTORY phase
+            if n >= DECIM_MED as u32 {
+                assert!(
+                    k.medium.hold,
+                    "enable {enable}, goal {goal}: not parked at tick {n}"
+                );
+            }
+        }
+        assert_eq!(k.faults.mask(), 0);
+    }
+}
+
+/// A shaft moved by hand under torque off leaves the estimate behind the
+/// pot, and a host that reads the position then writes that stale estimate
+/// as the goal. The edge sample disagrees with the estimate by more than
+/// the zone: the estimate is not kept, fusion seeds at the sample, its
+/// railed disturbance goes with it, and nothing latches, STALL included.
+#[test]
+fn torque_on_after_a_hand_move_seeds_at_the_sample() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table
+        .with_mut(|t| t.config.limits.stall_response = StallResponse::Fault);
+    let mut k = kernel();
+    for i in 0..4000u32 {
+        let pos = 1000 + ((i / 4) % 2000) as u16;
+        k.on_scan(frame(pos, BIAS), &sh);
+    }
+    for _ in 0..150 {
+        k.on_scan(frame(1000, BIAS), &sh);
+    }
+    let goal = sh
+        .table
+        .with(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.goal_position = goal;
+        t.control.lifecycle.torque_enable = true;
+    });
+    run_to(&mut k, &sh, frame(1000, BIAS), phase::CONTROL);
+    let band = 8 << 16;
+    let theta_pre = k.medium.fusion.theta_q16();
+    assert!(
+        ((goal << 16) - theta_pre).abs() <= band,
+        "precondition: the goal is on the estimate"
+    );
+    assert!(
+        (theta_pre - (1000 << 16)).abs() > 2 * band,
+        "precondition: the estimate lags the pot past the zone, at {}",
+        theta_pre >> 16
+    );
+    assert!(
+        k.medium.fusion.tau_d_counts().unsigned_abs() > 200,
+        "precondition: hand motion railed tau_d, got {}",
+        k.medium.fusion.tau_d_counts()
+    );
+    k.on_scan(frame(1000, BIAS), &sh);
+    assert_eq!(k.medium.fusion.theta_q16(), 1000 << 16);
+    assert_eq!(k.medium.fusion.tau_d_counts(), 0);
+    assert_eq!(k.medium.traj.theta_star_q16(), 1000 << 16);
+    for _ in 0..4000 {
+        k.on_scan(frame(1000, BIAS), &sh);
+        assert_eq!(k.faults.mask(), 0);
+    }
+}
+
+/// A goal past the band of the estimate is a move: the profile starts at
+/// the fresh estimate, seeded at the edge sample, and runs to the goal.
+#[test]
+fn torque_on_with_the_goal_past_the_band_moves_from_the_sample() {
+    let sh = Shared::new();
+    seed(&sh);
+    let mut k = kernel();
+    for _ in 0..2000 {
+        k.on_scan(frame(2000, BIAS), &sh);
+    }
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.goal_position = 2100;
+        t.control.lifecycle.torque_enable = true;
+    });
+    run_to(&mut k, &sh, frame(2000, BIAS), phase::CONTROL);
+    assert_eq!(k.medium.fusion.theta_q16(), 2000 << 16);
+    // a sample off the estimate, inside the zone
+    k.on_scan(frame(2003, BIAS), &sh);
+    assert_eq!(k.medium.fusion.theta_q16(), 2003 << 16);
+    assert_eq!(k.medium.traj.theta_star_q16(), 2003 << 16);
+    let mut prev = 2003 << 16;
+    let mut moved = false;
+    for _ in 0..4000 {
+        k.on_scan(frame(2000, BIAS), &sh);
+        let theta_star = k.medium.traj.theta_star_q16();
+        assert!(theta_star >= prev, "the profile turned back");
+        moved |= k.medium.traj.omega_star_q16() > 0;
+        prev = theta_star;
+    }
+    assert!(moved);
+    assert_eq!(prev, 2100 << 16);
+    assert_eq!(k.medium.traj.omega_star_q16(), 0);
 }
 
 #[test]

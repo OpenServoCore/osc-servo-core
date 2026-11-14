@@ -44,7 +44,7 @@ TIM1 runs center-aligned PWM at `TICK_HZ` (20 kHz). Each period it triggers two 
 | --- | --- | --- |
 | **FAST** | every tick, `TICK_HZ` = 20 kHz | window measurement, overcurrent trip, back-EMF sums, current loop, motor write |
 | **MEDIUM** | `DECIM_MED` = 10 ticks (2 kHz) | outer loops, estimators, limits, detectors, publishes; one phase per tick |
-| **SLOW** | `DECIM_SLOW` = 32 medium periods (62.5 Hz) | stall permit lease, undervoltage, the two heats; then the winding estimate, its derate and overtemperature; one stage per period |
+| **SLOW** | `DECIM_SLOW` = 32 medium periods (62.5 Hz) | stall permit lease, undervoltage, the two heats; then the winding estimate, its cutoff (overtemperature) and the shunt zero's aging; one stage per period |
 
 Medium phases, in data-flow order (`phase` in `kernel/scheduler/table.rs`):
 
@@ -56,10 +56,10 @@ Medium phases, in data-flow order (`phase` in `kernel/scheduler/table.rs`):
 | 3 | LIMITS | limits fold, OpenLoop base duty, stall fault |
 | 4 | VELOCITY | velocity loop or current clamp; current reference and band land |
 | 5 | RAIL | rail estimate and its fold, sensor screen, position error timer |
-| 6 | SLOW | the slow block's due stage when due; its finish one period later |
-| 7 | PUBLISH | estimates, mode, limits and sensors publish; tick-load close |
+| 6 | SLOW | the slow block's due stage when due; its finish one period later, with the shunt zero's aging step |
+| 7 | PUBLISH | the shunt zero's sample; estimates, mode, limits and sensors publish; tick-load close |
 | 8 | SPARE_A | configuration take after a commit |
-| 9 | SPARE_B | drive direction check while the wiring is unproven |
+| 9 | SPARE_B | none: the fast path alone |
 
 Module layout:
 
@@ -73,12 +73,30 @@ Module layout:
 
 Hand-off contracts: the medium half leaves the fast half a `Command` (drive kind, current reference and band, rail clamp); the FAST measurement reaches the same tick's medium phase as `Measured`. Only the CONTROL phase reads CONTROL, so a host write lands at the next period's CONTROL phase. The sample-to-command delay is fixed by the table ([control-theory.md, Why a Cascade](control-theory.md#why-a-cascade)).
 
+The shunt zero: every current reading subtracts the zero-current output of the sense chain, which moves with board temperature, over minutes. The tracker (`estimator/bias.rs`) keeps two zeros, driver awake and driver asleep, and takes at most one sample a control period, at PUBLISH, on that tick's trough sample. The sample is named by the bridge state the previous command left: asleep, a brake or a coast once the state has held `ZERO_SETTLE_TICKS`, or a Slow-decay drive whose brake half is at least the board's minimum; any other period feeds nothing. Each zero is a first-order filter with a time constant of 1024 periods (0.51 s). A zero that has taken no sample for `STALE_PERIODS` (205) SLOW periods, 3.3 s, is stale and moves by the other zero's steps, so a drift seen in one state carries into the other; a fresh one holds, and the pair learns the awake step. The age counts down at the SLOW finish. The FAST measurement reads the awake zero every tick. Pins: `the_zero_takes_one_sample_a_period_at_publish`, `an_unfed_zero_is_stale_after_stale_periods_of_slow`, `the_awake_step_is_learned_and_rides_the_torque_off_drift`.
+
+ADC wide codes: the converter can stick at a code just under a multiple of 256 while its input rises through the codes it then skips, so one code stands for a band of inputs on any channel. The wide-code map (CALIB `adc_wide_mid_q4`, per board since the converter is the chip's, host-written by calibration) gives slot `k` to code `(k << 8) | 0xff` and holds half the span the converter skips after that code, Q4 counts; 0 is no wide code there, and the all-zero map changes nothing. The kernel adds the slot on every channel it consumes, where the consumer reads the sample, so a stuck reading lands mid band, not at its edge. The fast samples take whole counts, the slot rounded half up (`Shared::adc_mid`); a consumer that carries fraction bits takes the slot in Q4 (`Shared::adc_mid_q4`, or the bare slot from `Shared::adc_wide_q4`). Every other code costs one compare.
+
+| Channel | Corrected at | Unit | Rate |
+| --- | --- | --- | --- |
+| drive window's shunt sample | `window::i_from_frame`, ahead of the zero | whole counts | FAST |
+| drive window's two taps | `window::vdiff_from_frame`, each ahead of the subtraction | whole counts | FAST |
+| trough shunt as the zero | the zero tracker's feed (`Fast::track_bias`) | Q4 | MEDIUM at PUBLISH, on a period that feeds |
+| rail | `VbusEst::step` | Q4: whole counts scale as a raw code does, the fraction lands on the guard bits | MEDIUM at RAIL |
+| NTC | the winding estimate (`Medium::estimate`) | whole counts | SLOW finish and the boot seed |
+| pot | `phases::pos_q4`, below | Q4, through the table's local gain | MEDIUM |
+| Vref | no kernel consumer: the host applies the map | - | - |
+
+Everything downstream reads the corrected value: the loops, the overcurrent trip, the duty limiter and the stall check the current; the rail clamp, the rail fold and undervoltage the rail; the winding estimate and its cutoff the NTC. Raw stays raw: the tick block's raw fields, TEL rows, the shunt burst, the sensor screen's pot and the boot rest measurements hold the converter's codes, so a TEL row can carry a raw field beside the corrected value derived from it (`i_tick_counts`, `vdiff_counts`, `current_bias_counts`, `vbus_counts`, `t_ntc_cc`). Pins: `a_wide_code_reads_mid_band_on_every_channel`, `the_zero_the_rail_and_the_ntc_read_every_wide_code_mid_band`, `the_trip_compares_the_corrected_current`, `a_written_map_leaves_every_raw_field_alone`; an all-zero map changes no reading (`kernel_trace_matches_golden`, `a_zero_map_reads_every_window_code_raw`, `a_whole_count_tap_steps_as_its_code`).
+
+The position measurement: the observer and its seeds read the pot through one function (`phases::pos_q4`), so they never disagree. The wide-code step is taken in raw counts ahead of the table: a code whose low eight bits are all set gains its slot of the map (`Shared::adc_wide_q4`), and a live table is read again at the corrected raw count, `lin = table(raw + map[raw >> 8] / 16)` (Q4, floored), in the interval that holds it. A wide code is the last code of its interval, so once the slot reaches a count the band's middle lies in the interval above and takes that interval's gain, not the code's own; past the table's last point the reading is the identity. On the identity it is the bare slot. A stuck reading lands mid band, not at its edge, and a goal inside the band can rest. Every other code costs one compare, and the second table read runs only on a nonzero slot. The hold band keeps the gain of the code's own interval. Pin: `wide_step_reads_the_table_where_the_band_lies`. A position table should be built from readings that already carry the step, so the table holds the pot alone. The raw sample stays raw for the sensors publish, TEL `pos` and the sensor screen.
+
 ### 2.3 Tick sequence
 
 `runtime::isr::on_adc_dma_tc` and `Kernel::on_tick` run, in order:
 
 1. Increment `sample_tick`; publish the scan's shunt and taps in the tick block.
-2. Spare-phase arbitration: boot on the first tick, else the configuration take on SPARE_A when due ([sec 6](#6-the-configuration-take)), else on SPARE_B the drive direction check while the wiring is unproven: its plain check, or its stage (`DRIVE_STAGE`).
+2. Spare-phase arbitration: boot on the first tick, else the configuration take on SPARE_A when due ([sec 6](#6-the-configuration-take)).
 3. FAST measure: the window the previous command drove, published in the tick block.
 4. TEL row, while a burst streams ([sec 5](#5-cut-through-tel)).
 5. The medium phase.
@@ -90,17 +108,20 @@ Hand-off contracts: the medium half leaves the fast half a `Command` (drive kind
 
 The next trough scan lands mid-period and the next crest scan near the period's end, in the same block. The tick moves the trough samples out by `TROUGH_DONE` and finishes crest reads and the row's DMA arm by `FRAME_DONE` (`the_tick_reads_its_scan_before_the_next_lands`).
 
+The current loop in step 6 takes the reading step 3 measured, with two exceptions that it takes as no reading. A window under the shunt floor reports nothing. The first window read after a command the bridge drops reads far over the winding current, and on the proportional gain that one reading steps the drive across zero. A board names the narrowest commanded width that comes out as a pulse (`KernelTiming::bridge_min_ticks`); the loop skips the first read window after a command of 1 tick up to one under it, in either direction. Zero duty is not a dropped command, so a lift from rest, the park and its wake read as before, and a board constant of 0 turns the gate off. Only the loop skips the reading: the overcurrent trip, the held current, the tick block and the observers see every read window (`the_first_reading_after_a_dropped_pulse_never_reaches_the_current_loop`).
+
+On a tick with no reading the loop integrates nothing. It commands the reference's volts through the winding on top of the feed-forward, `r x i_ref + u_ff`, and leaves its integrator at `r x i_ref`, so a constant reference under the floor is a constant command, a reference whose volts clear the floor opens a window on its first command, and the first reading back starts from those volts (`the_command_never_integrates_under_the_shunt_floor`, `under_the_floor_the_command_is_the_reference_through_the_winding`, `the_band_under_the_floor_holds_at_most_the_floors_volts_over_r`). `r` is CALIB `r_q12`, or the loop's own `i_kp_q88` while that is 0; the configuration take selects it ([sec 6.2](#62-the-take)), so the tick tests nothing (`an_unidentified_winding_is_commanded_through_the_loops_own_gain`). Under the floor the held current is that reference: the observer, the limits and the tick block's `i_tick_counts` read it there, with `tick_flags` still naming no reading. The overcurrent trip and the back-EMF sums take a reading or nothing (`the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum`). OpenLoop holds its last reading through the band as before. The rule and its limits are in [control-theory](control-theory.md#the-blind-band-under-the-floor).
+
 ### 2.4 Event slots
 
 | Event | Slot | Rule |
 | --- | --- | --- |
 | Configuration take | first SPARE_A after a commit | owns the phase; holds no TX lane |
 | SLOW block | SLOW phase, every `DECIM_SLOW` periods | the due stage, then the finish on the next period's SLOW phase (`the_slow_stages_take_one_period_each`); each holds the TX lane (`slow_stage_ticks_hold_the_tel_lane`) |
-| Drive direction stage | SPARE_B, while the wiring is unproven | its own phase, apart from the take's; holds no TX lane |
 | Tick-load close | PUBLISH (`HEALTH_CLOSE_PHASE`) | never on a stage or take phase (`health_close_lands_only_on_publish_while_streaming`) |
 | TEL lane step | end of tick | at most one per tick; none on a head, bank or stage tick |
 
-Arbitration is the first `match` in `on_tick`: boot, then the take, then the drive direction check.
+Arbitration is the first `match` in `on_tick`: boot, then the take.
 
 > **Two rare events share a tick only where the budget table prices the combination.**
 
@@ -125,13 +146,15 @@ One build of the same firmware, `--features experiment`, for captures where the 
 
 | Runs | Stripped (compiled out, not switched off) |
 | --- | --- |
-| FAST every tick: the window measurement, the bias tracker, the tick block publish, the overcurrent trip, the motor write | the current, velocity and position loops, the trajectory generator |
-| OpenLoop only: `goal_duty` clamped to `duty_max_q15`, `openloop_decay`, `openloop_zero_brake` and `drive_polarity` honoured; the `mode` byte is accepted and ignored, `mode_active` publishes OpenLoop | the duty limiter and the limits fold: peak cap, derate, rail fold, endstop, press fold, stall verdict |
-| MEDIUM: CONTROL (the read, the enable edge, the drive kind), the bus dead-man on the RAIL phase, PUBLISH (`current_bias_counts`, `mode_active`, `fault_code`, `fault_flags`), the configuration take on SPARE_A; the window floors at the first tick | the estimators (fusion observer, back-EMF boxcar, omega switch, rail estimate, winding thermal), the detectors (sensor screen, position error, stall, undervoltage, overtemperature, data-state entry check, Ke belt, drive direction check), the position table inside the kernel, the stall permit lease |
+| FAST every tick: the window measurement, the tick block publish, the overcurrent trip, the motor write | the current, velocity and position loops, the trajectory generator |
+| OpenLoop only: `goal_duty` clamped to `duty_max_q15`, `openloop_decay`, `openloop_zero_brake` and `drive_polarity` honoured; the `mode` byte is accepted and ignored, `mode_active` publishes OpenLoop | the duty limiter and the limits fold: peak cap, rail fold, endstop, press fold, stall verdict |
+| MEDIUM: CONTROL (the read, the enable edge, the drive kind), the bus dead-man on the RAIL phase, the shunt zero's aging step every `DECIM_SLOW` periods on the SLOW phase, PUBLISH (the shunt zero's sample, `current_bias_counts`, `mode_active`, `fault_code`, `fault_flags`), the configuration take on SPARE_A; the window floors at the first tick | the estimators (fusion observer, back-EMF boxcar, omega switch, rail estimate, winding thermal), the detectors (sensor screen, position error, stall, undervoltage, overtemperature, data-state entry check, Ke belt), the position table inside the kernel, the stall permit lease |
 
-The fault latch has two raise points. The **raw current trip** is the production overcurrent detector: `|i_meas|` over `oc_trip_counts` for `oc_trip_ticks` consecutive valid windows latches `over_current` and the drive coasts. The **bus dead-man** is `bus_deadman_ticks` (CONTROL, protocol sec 5.8): nonzero with torque on, a countdown in kernel ticks that every instruction the bus dispatches to this servo reloads (`Shared::bus_touch`, a generation counter the kernel compares once per medium period) and a streaming TEL burst holds; at zero the kernel latches `deadman` (bit 7, code 9) and the drive coasts until the torque enable ack. Torque off clears the countdown and a fresh enable starts it from the field. The stripped fields publish zero; the floors publish as today, so the host tools still refuse to drive without them.
+The fault latch has two raise points. The **raw current trip** is the production overcurrent detector: `|i_meas|` over `oc_trip_counts` for `oc_trip_ticks` consecutive valid windows latches `over_current` and the drive coasts. The **bus dead-man** is `bus_deadman_ticks` (CONTROL, protocol sec 5.8): nonzero with torque on, a countdown in kernel ticks that every instruction the bus dispatches to this servo reloads (`Shared::bus_touch`, a generation counter the kernel compares once per medium period) and a streaming TEL burst holds; at zero the kernel latches `deadman` (bit 7, code 9) and the drive coasts until the torque enable ack. Torque off clears the countdown and a fresh enable starts it from the field. The loaded countdown publishes as the permit bit of `limit_flags`, the grant the burst arm reads for a seat outside the soft limits, so a seated burst arms under the dead-man as it does under the production lease. The other stripped fields publish zero; the floors publish as today, so the host tools still refuse to drive without them.
 
-The experiment tick is a strict subset of the production tick (no estimator, no loop, no fold), so the production rows of [sec 4](#4-budgets-and-the-des) and their DES pins bound it: it carries no pin of its own. CI builds the image and runs the three binary gates on it. `osc-dev-v006 scripts/build-image.sh --experiment <rev>` builds `osc-dev-v006-app-experiment`; the pins are `kernel/phases/experiment/tests.rs` (`openloop_duty_is_the_goal`, `the_trip_coasts_and_the_ack_rearms`, `the_deadman_counts_bus_silence`, `publish_is_the_truth`).
+The experiment tick is a strict subset of the production tick (no estimator, no loop, no fold), so the production rows of [sec 4](#4-budgets-and-the-des) and their DES pins bound it: it carries no pin of its own. CI builds the image and runs the three binary gates on it. `osc-dev-v006 scripts/build-image.sh --experiment <rev>` builds `osc-dev-v006-app-experiment`; the pins are `kernel/phases/experiment/tests.rs` (`openloop_duty_is_the_goal`, `the_trip_coasts_and_the_ack_rearms`, `the_deadman_counts_bus_silence`, `the_deadman_reloads_a_field_written_under_torque`, `the_deadman_publishes_the_permit_grant`, `the_zero_takes_one_sample_a_period_at_publish`, `an_unfed_zero_is_stale_after_stale_periods_of_slow`, `publish_is_the_truth`).
+
+The `deadman` feature gives the production kernel the same bus dead-man, for bench work on the closed loops: the same countdown on the RAIL phase, read ahead of CONTROL and started at the enable edge, and its fault turns the drive off through the latch like any other. The stall permit lease, `limit_flags`, the limits fold and the detectors are unchanged, and no capability bit names the build, so the host writes the field itself. The image carries no budget row and no DES pin of its own: it is a bench tool, never a release, and with the feature off the production image is unchanged. CI builds it and runs the three binary gates on it. `osc-dev-v006 scripts/build-image.sh --deadman <rev>` builds `osc-dev-v006-app-deadman`; the pins are `kernel/tests.rs` (`deadman::the_deadman_lapses_bus_silence_and_the_enable_edge_acks`, `deadman::the_deadman_reloads_on_a_dispatched_instruction`, `deadman::the_deadman_holds_while_a_burst_streams`, `deadman::the_deadman_takes_a_field_written_under_torque`, and `the_deadman_field_is_ignored_without_the_feature` for the default image).
 
 ---
 
@@ -167,8 +190,9 @@ A bus body can exceed a tick period (the `Deadline` body and every `frame` row e
 | Data | Writer | Kernel access |
 | --- | --- | --- |
 | CONTROL | bus | volatile reads via `region_ptr`, once per period at CONTROL; cross-field tearing accepted |
-| CONFIG, CALIB | bus | only through the take ([sec 6](#6-the-configuration-take)) |
+| CONFIG, CALIB | bus | only through the take ([sec 6](#6-the-configuration-take)), the ADC wide-code map aside |
 | position table | bus | volatile reads (`Shared::pos_lut_q4`) |
+| ADC wide-code map (CALIB `adc_wide_mid_q4`) | bus | one volatile byte read where a consumer's sample sits on a wide code, on any channel (`Shared::adc_wide_q4`); a slot is one byte, so it never tears |
 | tick block | ADC DMA and tick ISR (scan, `sample_tick`), then kernel | sole writer after the landing |
 | estimates, references, mode, limits, fault byte | kernel | sole writer |
 | health block | chip side (ISR wrapper, main loop) | none |
@@ -187,7 +211,7 @@ No reference is formed into a region another context writes. Cross-context acces
 | Rows | Scope |
 | --- | --- |
 | `KERNEL`, `KERNEL_MEAN`, `TICK_PUBLISH` | plain tick body by regime (Open, Closed) and phase, maximum and mean |
-| `REFRESH`, `SLOW_DUE`, `SLOW_FINISH`, `DRIVE_STAGE`, `HEALTH_CLOSE`, `CATCH_UP` | events on top of a tick |
+| `REFRESH`, `SLOW_DUE`, `SLOW_FINISH`, `HEALTH_CLOSE`, `CATCH_UP` | events on top of a tick |
 | `TEL_ROW`, `TEL_BANK`, `TEL_HEAD`, `TEL_POLL`, `TEL_FEED`, `TEL_ARM`, `TEL_PATCH`, `TEL_LANE_MEAN` | TEL row and lane steps |
 | `LAYOUT` | layout allowance on every kernel row ([sec 4.2](#42-the-layout-allowance)) |
 | `ENTRY_EXIT`, `ENTRY` | interrupt entry and exit |
@@ -283,7 +307,7 @@ Lane rules:
 
 ## 6. The configuration take
 
-CONTROL is read field by field. CONFIG and CALIB reach the kernel only as a whole committed set, through its copy `KernelConfig` (`kernel/config.rs`).
+CONTROL is read field by field. CONFIG and CALIB reach the kernel only as a whole committed set, through its copy `KernelConfig` (`kernel/config.rs`). The one exception is the ADC wide-code map ([sec 2.2](#22-rates-and-phases)), read a byte at a time, only where a consumed sample of any channel sits on a wide code: copying it would lengthen every take for a value the steady tick never loads.
 
 ### 6.1 The even/odd count
 

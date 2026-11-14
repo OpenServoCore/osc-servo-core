@@ -20,7 +20,7 @@ pub enum Mode {
 pub struct ControlLifecycle {
     pub torque_enable: bool,
     /// Let the motor stall on purpose: drops the stall trip and the endstop
-    /// band, and NOTHING else - the peak, derate and rail
+    /// band, and NOTHING else - the peak, rail and goal
     /// ceilings still compose. Identification pushes into a hard stop to measure R and
     /// L, which is precisely what those two guards exist to prevent, and no
     /// soft-limit value can express it because a stop can sit AT the position
@@ -56,7 +56,8 @@ pub struct ControlLifecycle {
     /// to this servo reloads and a TEL burst holds; at zero the kernel
     /// latches `deadman` and the drive coasts until the torque enable ack.
     /// Torque off clears the countdown; a fresh enable starts it from the
-    /// field. 0 is off. The production image accepts and ignores it.
+    /// field. 0 is off. The production image accepts and ignores it unless
+    /// built with `deadman`, where it counts the same.
     pub bus_deadman_ticks: u16,
 }
 
