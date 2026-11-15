@@ -1,7 +1,7 @@
-use super::Medium;
 use super::fast::Fast;
 use super::loops::faults::{self, FaultLatch};
 use super::loops::limits;
+use super::{Life, Medium};
 use crate::Shared;
 use crate::kernel::config::KernelConfig;
 use crate::math::q_mul_u;
@@ -11,7 +11,8 @@ use crate::regions::control::Mode;
 const PERMIT_LEASE_TICKS: u8 = 63;
 
 impl Medium {
-    /// LIMITS: the band, the OpenLoop base duty, the stall verdict.
+    /// LIMITS: the band, the OpenLoop base duty, the stall verdict, and
+    /// the held current's square into the heat's SLOW-cycle sum.
     pub(in crate::kernel) fn limit(
         &mut self,
         cfg: &KernelConfig,
@@ -45,9 +46,11 @@ impl Medium {
         } else {
             0
         };
+        let i_held_abs = fast.i_meas_last().unsigned_abs();
+        self.limits.heat_sample(i_held_abs);
         let limits::Fold { band, terms } = self.limits.fold(
             &limits::FoldIn {
-                i_held_abs: fast.i_meas_last().unsigned_abs() as u32,
+                i_held_abs: i_held_abs as u32,
                 omega_hat_abs_cps: self.fusion.omega_q16().unsigned_abs() >> 16,
                 tau_d_abs_counts: self.fusion.tau_d_counts().unsigned_abs(),
                 theta_hat_counts: self.fusion.theta_q16() >> 16,
@@ -59,7 +62,9 @@ impl Medium {
         );
         self.i_band = band;
         // the stall-safe duty lim x R / vbus: winding R alone, so it errs low
-        // by the bridge and shunt; unset R keeps it at the floor
+        // by the bridge and shunt; unset R keeps it at the floor. The stored
+        // `r_q12`, not the one at the estimate's temperature the loops read:
+        // this is a ceiling, which must err low, and a cold resistance does
         let r_q12 = cfg.motor.r_q12;
         self.ol_base_q15 = if r_q12 == 0 {
             cfg.ol_floor_q15
@@ -73,7 +78,7 @@ impl Medium {
             let v = (lim.unsigned_abs() * r_q12 as u32) >> 12;
             q_mul_u(v, self.vbus.recip_q15(), 15).min(cfg.ol_floor_q15 as u32) as u16
         };
-        if self.run && self.limits.stall_fault_pending() {
+        if self.life != Life::Off && self.limits.stall_fault_pending() {
             faults.raise(faults::BIT_STALL, faults::CODE_STALL);
         }
         // one closed side makes the band asymmetric; a zero limit closes

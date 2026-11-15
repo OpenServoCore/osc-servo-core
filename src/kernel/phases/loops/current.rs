@@ -71,12 +71,18 @@ impl CurrentLoop {
         self.integ_vq16 = 0;
     }
 
+    /// The integral at `v_vc` whole vcounts, which the caller holds inside
+    /// the integrator's limit.
+    pub fn seed(&mut self, v_vc: i32) {
+        self.integ_vq16 = v_vc << 16;
+    }
+
     /// One FAST-tick update -> duty. `i_meas` None is a tick with no
     /// reading to take: a window under the shunt floor, or the first one
     /// read after a pulse the bridge dropped. The bridge is a voltage
     /// source under the floor, so the loop commands the reference's volts
     /// through the winding, `r_q12 x i_ref` (Q.12 vcounts per ccount,
-    /// `KernelConfig::r_loop_q12`), on top of the feed-forward (`u_ff_vc`),
+    /// `Command::r_loop_q12`), on top of the feed-forward (`u_ff_vc`),
     /// and leaves the integrator there: nothing integrates on a current
     /// nobody read, and the first reading back starts from those volts.
     /// `rail` and `recip_vbus_q15` must describe the same vbus

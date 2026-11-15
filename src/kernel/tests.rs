@@ -7,7 +7,7 @@ use super::phases::fast;
 use super::phases::loops::{duty_limit, faults, limits};
 use super::*;
 use crate::budget::Events;
-use crate::estimator::{FusionObs, OmegaSource, bemf, bias, window};
+use crate::estimator::{FusionObs, OmegaBlend, bemf, bias, omega_blend, window};
 use crate::math::q_mul;
 use crate::regions::config::{StallResponse, ms_ticks};
 use crate::regions::control::Mode;
@@ -113,8 +113,7 @@ fn seed(shared: &Shared) {
         c.fault_cfg.rail_fold_q8 = 6 << 8;
         c.fusion.l1_q016 = 16384;
         c.fusion.l2_q88 = 1024;
-        // l3 * B is the tau_d loop gain: at the b_i-encoded B (1.0 below)
-        // 0.5 cc per count is stable, 2.0 rails the filter
+        // l3 * B is the tau_d loop gain
         c.fusion.l3_q88 = 128;
         c.fault_cfg.pos_error_counts = 400;
         c.fault_cfg.pos_error_time_ticks = ms_ticks(500);
@@ -123,13 +122,12 @@ fn seed(shared: &Shared) {
         let cal = &mut t.calib;
         cal.sense.i_window_min_ticks = 100;
         cal.sense.v_window_min_ticks = 100;
-        cal.motor.ke_vpc_q = 256; // 0.0625 vcounts per c/s
-        cal.motor.r_q12 = 8192; // 2.0 vcounts/ccount
-        cal.motor.recip_ke_q = 16 << 10; // 16 c/s per vcount
-        // plant B ~= 1.33 c/s per ccount per medium tick (200/1500 x 10);
-        // encoded 1.0 (the old Q0.16-ceiling dynamics, kept so the pinned
-        // integer sims stand); correction gains absorb the gap
-        cal.motor.b_i_q313 = 8192;
+        cal.motor.ke_vpc_q = 4096 >> PLANT_KE_SHIFT;
+        cal.motor.r_q12 = 4096 << PLANT_R_SHIFT;
+        cal.motor.recip_ke_q = 1024 << PLANT_KE_SHIFT;
+        cal.motor.b_i_q313 = PLANT_B_I_Q313;
+        cal.motor.fric_fc_counts = PLANT_FRIC_FC_COUNTS;
+        cal.motor.fric_fv_q016 = PLANT_FRIC_FV_Q016;
         t.telemetry.refs.current_bias_counts = BIAS;
         t.control.lifecycle.torque_enable = false;
         t.control.lifecycle.mode = Mode::Position;
@@ -1460,9 +1458,9 @@ fn under_the_floor_the_command_is_the_reference_through_the_winding() {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 160;
-        // 2.0 x 40 counts + 0.0625 x 160 c/s = 90 vcounts = 36 ticks: the
+        // 2.0 x 49 counts + 0.0625 x 160 c/s = 108 vcounts = 43 ticks: the
         // whole band sits under the 100-tick floor
-        t.config.limits.current_limit_counts = 40;
+        t.config.limits.current_limit_counts = 49;
     });
     let mut k = kernel();
     let rest = frame(2000, BIAS);
@@ -1884,11 +1882,94 @@ fn torque_off_lets_the_heat_leak() {
     assert_eq!(k.faults.mask(), 0);
 }
 
+/// The OpenLoop hold with no rise (`th_rise_q016` 0, so the warm factor is
+/// 0) on a one-period leak (`thermal_tau_s` 0, shift 0): the rotor heat
+/// after each due reads that cycle's mean square exactly.
+fn bare_heat_rig(sh: &Shared) -> Kernel<FakeIo> {
+    seed(sh);
+    seed_estimate(sh);
+    write_config(sh, |t| {
+        t.calib.thermal.th_rise_q016 = 0;
+        t.config.limits.thermal_tau_s = 0;
+    });
+    kernel()
+}
+
+/// Ticks `f` until the next tick is the CONTROL tick of the period `n`
+/// periods after a SLOW due.
+fn to_slow_period(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame, n: u8) {
+    k.on_scan(f, sh);
+    while !(k.phase == phase::CONTROL && k.medium.slow_periods == n) {
+        k.on_scan(f, sh);
+    }
+}
+
+/// The heat reads the SLOW cycle's mean of the held current squared, not
+/// one sample of it: a hold whose current alternates 400 counts and 0
+/// every MEDIUM period heats as 400^2 / 2 = 80000 counts squared on every
+/// cycle, whichever parity of the cycle's periods carries the current.
+#[test]
+fn a_current_alternating_each_period_heats_as_half_its_square_at_either_phase() {
+    let hot = frame(2000, BIAS + 400);
+    let cold = frame(2000, BIAS);
+    for parity in [0, 1] {
+        let sh = Shared::new();
+        let mut k = bare_heat_rig(&sh);
+        settle(&mut k, &sh, hot);
+        to_slow_period(&mut k, &sh, hot, 0);
+        for due in 0..8 {
+            for _ in 0..DECIM_SLOW {
+                let (f, i) = if k.medium.slow_periods % 2 == parity {
+                    (hot, 400)
+                } else {
+                    (cold, 0)
+                };
+                periods(&mut k, &sh, f, 1);
+                assert_eq!(k.fast.i_meas_last(), i);
+            }
+            assert_eq!(k.medium.slow_periods, 0);
+            assert_eq!(
+                k.medium.limits.heats()[0],
+                80_000,
+                "parity {parity}, due {due}"
+            );
+        }
+        assert_eq!(k.fast.duty_q15, 8000, "the hold drives");
+    }
+}
+
+/// With nothing driving the held current is 0, so the cycle's mean falls
+/// on its own: torque off 15 periods into a cycle of a 400-count hold
+/// leaves that cycle's due the 15 driven periods' share, 15 x 160000 / 32
+/// = 75000 counts squared, and the next due 0, the shunt still reading
+/// 400 counts on every frame.
+#[test]
+fn torque_off_drops_the_heat_mean_within_one_cycle() {
+    let hot = frame(2000, BIAS + 400);
+    let sh = Shared::new();
+    let mut k = bare_heat_rig(&sh);
+    settle(&mut k, &sh, hot);
+    slow_periods(&mut k, &sh, hot, 2);
+    to_slow_period(&mut k, &sh, hot, 0);
+    assert_eq!(k.medium.limits.heats()[0], 160_000);
+    to_slow_period(&mut k, &sh, hot, 15);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    to_slow_period(&mut k, &sh, hot, 0);
+    assert_eq!(k.medium.limits.heats()[0], 75_000);
+    assert_eq!(k.fast.i_meas_last(), 0);
+    to_slow_period(&mut k, &sh, hot, 1);
+    to_slow_period(&mut k, &sh, hot, 0);
+    assert_eq!(k.medium.limits.heats()[0], 0);
+}
+
 /// One thermal limit: a hold at the 1200-count cap heads for a fixed point
 /// far over the 90.00 C cutoff, and until the estimate reads the cutoff
 /// nothing takes current away: the ceiling is the cap and no term binds on
-/// every period. The 74th finish, 1.18 s in, reads 90.38 C after 89.51 C,
-/// latches the fault, and the bridge is off from that tick. The winding
+/// every period. The heats step on a finished cycle's mean, so the first
+/// due has no current behind it: the 75th finish, 1.2 s in, reads 90.38 C
+/// after 89.51 C, latches the fault, and the bridge is off from that tick.
+/// The winding
 /// then cools with the fault standing: an ack while the estimate still
 /// reads the cutoff or more never drives, and once it reads less an ack
 /// clears and the hold drives again.
@@ -1921,7 +2002,7 @@ fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
         }
     }
     let t_latch = therm(&sh).0;
-    assert_eq!((finishes, last_under, t_latch), (74, 8951, 9038));
+    assert_eq!((finishes, last_under, t_latch), (75, 8951, 9038));
     assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP);
     assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
@@ -1955,6 +2036,217 @@ fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
     settle(&mut k, &sh, rest);
     assert_eq!(k.faults.mask(), 0);
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
+}
+
+fn r_hat(sh: &Shared) -> u16 {
+    sh.table.with(|t| t.telemetry.estimates.r_hat_q12)
+}
+
+/// Ticks `f` through the next SLOW finish and the PUBLISH phase behind it.
+fn to_finish(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame) {
+    k.on_scan(f, sh);
+    while !(k.medium.slow_periods == 1 && k.phase == phase::PUBLISH + 1) {
+        k.on_scan(f, sh);
+    }
+}
+
+/// The resistance the control path reads is the stored one wherever the
+/// heat model adds nothing: from the boot tick with no NTC curve, through
+/// a hot hold there; on a curve with nothing held; and on a failed NTC,
+/// whose estimate feeds no rise back, the finish after a settled hold had
+/// it at 2.222 vcounts per count.
+#[test]
+fn r_hat_is_the_stored_resistance_with_no_heat_unset_or_on_a_failed_ntc() {
+    use crate::estimator::thermal::flag;
+    let hot = frame(2000, BIAS + 400);
+    let sh = Shared::new();
+    seed(&sh);
+    seed_estimate(&sh);
+    write_config(&sh, |t| t.calib.thermal.ntc_k1_q88 = 0);
+    let mut k = kernel();
+    k.on_scan(hot, &sh);
+    assert_eq!(r_hat(&sh), 8192, "the boot tick");
+    settle(&mut k, &sh, hot);
+    ticks(&mut k, &sh, hot, HEAT_SETTLE);
+    assert_eq!(k.fast.i_meas_last(), 400);
+    assert_eq!((therm(&sh).1, r_hat(&sh)), (flag::UNSET, 8192));
+
+    let sh = Shared::new();
+    seed(&sh);
+    seed_estimate(&sh);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    let mut k = kernel();
+    ticks(&mut k, &sh, frame(2000, BIAS), BASE_FAST_TICKS);
+    assert_eq!((therm(&sh).0, r_hat(&sh)), (2500, 8192), "nothing held");
+
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+    settle(&mut k, &sh, hot);
+    ticks(&mut k, &sh, hot, HEAT_SETTLE);
+    assert_eq!((therm(&sh).0, r_hat(&sh)), (5331, 9103));
+    let dead = SensorFrame {
+        ntc_raw: 4090,
+        ..hot
+    };
+    to_finish(&mut k, &sh, dead);
+    assert_eq!((therm(&sh).1, r_hat(&sh)), (flag::NTC_FAULT, 8192));
+}
+
+/// A held current raises the resistance with the estimate, finish by
+/// finish, to the value the warm factor gives: the 400-count hold settles
+/// 28.31 C over the NTC, where copper is 0.393 % x 28.31 = 11.12 % over
+/// cold (7290 in Q0.16), and 2.0 vcounts per count reads 8192 + (8192 x
+/// 7290 >> 16) = 9103, 2.222. Torque off, it falls back with the heat:
+/// five tau on, 0.18 C over reads 8197.
+#[test]
+fn r_hat_rises_with_a_held_current_to_the_warm_factors_value_and_falls_as_it_cools() {
+    let sh = Shared::new();
+    seed(&sh);
+    seed_estimate(&sh);
+    let mut k = kernel();
+    let hot = frame(2000, BIAS + 400);
+    k.on_scan(hot, &sh);
+    let mut last = r_hat(&sh);
+    assert_eq!(last, 8192, "the boot tick");
+    settle(&mut k, &sh, hot);
+    for _ in 0..HEAT_SETTLE / SLOW {
+        ticks(&mut k, &sh, hot, SLOW);
+        let r = r_hat(&sh);
+        assert!(r >= last, "{r} after {last}");
+        last = r;
+    }
+    assert_eq!(therm(&sh).0, 5331);
+    assert_eq!(k.medium.thermal.warm_q16(), 7290);
+    assert_eq!(r_hat(&sh), 9103);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    ticks(&mut k, &sh, frame(2000, BIAS), 1280 * SLOW);
+    assert_eq!((therm(&sh).0, r_hat(&sh)), (2518, 8197));
+}
+
+/// A new `r_q12` is the one warmed from the configuration take on, a
+/// period after its commit and with no finish in between: at the settled
+/// hold's 11.12 % a write of 1.0 reads 4096 + 455, a write the factor
+/// carries past the field saturates at its top, an unidentified winding
+/// reads 0 at any heat, and the first value back reads 9103 again.
+#[test]
+fn r_hat_follows_a_new_r_q12_at_the_take_and_saturates() {
+    let sh = Shared::new();
+    seed(&sh);
+    seed_estimate(&sh);
+    let mut k = kernel();
+    let hot = frame(2000, BIAS + 400);
+    settle(&mut k, &sh, hot);
+    ticks(&mut k, &sh, hot, HEAT_SETTLE);
+    to_finish(&mut k, &sh, hot);
+    assert_eq!(r_hat(&sh), 9103);
+    for (r_q12, want) in [(4096, 4551), (60000, u16::MAX), (0, 0), (8192, 9103)] {
+        write_config(&sh, |t| t.calib.motor.r_q12 = r_q12);
+        periods(&mut k, &sh, hot, 2);
+        assert_eq!(k.cfg.motor.r_q12, r_q12, "taken");
+        assert_eq!(r_hat(&sh), want, "{r_q12}");
+    }
+    assert!(
+        (2..DECIM_SLOW).contains(&k.medium.slow_periods),
+        "a finish ran: the take alone did not move it"
+    );
+}
+
+/// The back-EMF boxcar reads the same speed on a warm winding as on a
+/// cold one. The frames stand in for the plant: at one duty and one speed
+/// the window's volts and the back-EMF are the same, so a winding an
+/// eighth over cold carries eight ninths of the current, and the drop the
+/// boxcar subtracts is the same 360 vcounts, cold 2.0 x 180 counts and
+/// warm 2.25 x 160. A rise gain of 7246 settles the 160-count hold 31.83
+/// C over the NTC, where the factor is an eighth and `r_hat` reads 9216.
+/// Both read (293 x 2960 / 1200 - 360) x 16 = 5803 c/s; the stored
+/// resistance alone reads the warm winding 0.25 x 160 x 16 = 640 c/s
+/// fast.
+#[test]
+fn the_boxcar_reads_a_warm_winding_at_the_speed_it_read_cold() {
+    let read = |i: u16, th_rise_q016: u16| {
+        let sh = Shared::new();
+        seed(&sh);
+        seed_estimate(&sh);
+        write_config(&sh, |t| t.calib.thermal.th_rise_q016 = th_rise_q016);
+        let mut k = kernel();
+        let f = frame(2000, BIAS + i);
+        settle(&mut k, &sh, f);
+        ticks(&mut k, &sh, f, HEAT_SETTLE);
+        run_to(&mut k, &sh, f, phase::PUBLISH + 1);
+        let omega = sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps);
+        (therm(&sh).0, r_hat(&sh), omega)
+    };
+    assert_eq!(read(180, 0), (2500, 8192, 5803), "cold");
+    assert_eq!(read(160, 7246), (5683, 9216, 5803), "warm");
+    assert_eq!(read(160, 0), (2500, 8192, 6443), "warm on the stored R");
+}
+
+/// A current reference held under the shunt floor on a warm winding: a
+/// 40-count limit under a rise gain at the top of its field, which settles
+/// the held reference 16.57 C over the NTC, `r_hat` 8725.
+fn warm_blind_rig(sh: &Shared) -> Kernel<FakeIo> {
+    seed(sh);
+    seed_estimate(sh);
+    write_config(sh, |t| {
+        t.calib.thermal.th_rise_q016 = u16::MAX;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = 40;
+        t.config.limits.current_limit_counts = 40;
+    });
+    let mut k = kernel();
+    let rest = frame(2000, BIAS);
+    to_first_command(&mut k, sh, rest);
+    k.on_scan(rest, sh);
+    // cold: 2.0 x 40 counts = 80 vcounts = 32 ticks
+    assert_eq!((r_hat(sh), k.fast.ticks), (8192, 32));
+    assert_eq!(k.fast.duty_q15, blind_duty(&k, 8192));
+    ticks(&mut k, sh, rest, HEAT_SETTLE);
+    assert_eq!((therm(sh).0, r_hat(sh)), (4157, 8725));
+    k
+}
+
+/// On a tick with no reading the loop commands the reference through the
+/// resistance at the estimate's temperature, `r_hat x i_ref`: warm, 2.130
+/// x 40 counts = 85 vcounts = 34 ticks where the stored 2.0 commanded 32,
+/// tick for tick as the reference stands. An unidentified winding keeps
+/// the loop's own gain as the take chose it, unscaled by the heat.
+#[test]
+fn under_the_floor_a_warm_winding_is_commanded_through_r_hat() {
+    let sh = Shared::new();
+    let mut k = warm_blind_rig(&sh);
+    let rest = frame(2000, BIAS);
+    assert_eq!(k.cmd.r_loop_q12, 8725);
+    for _ in 0..200 {
+        k.on_scan(rest, &sh);
+        assert_eq!(k.fast.duty_q15, blind_duty(&k, 8725));
+        assert_eq!(k.fast.ticks, 34);
+    }
+    assert_eq!(k.fast.i_meas_last, 40);
+    // 1.5 x 40 counts = 60 vcounts = 24 ticks, the estimate still warm
+    write_config(&sh, |t| {
+        t.calib.motor.r_q12 = 0;
+        t.config.loop_current.i_kp_q88 = 384;
+    });
+    periods(&mut k, &sh, rest, 2);
+    assert_eq!((r_hat(&sh), k.cmd.r_loop_q12), (0, 384 << 4));
+    assert_eq!(k.fast.duty_q15, blind_duty(&k, 384 << 4));
+    assert_eq!(k.fast.ticks, 24);
+    assert!(therm(&sh).0 > 4000, "{}", therm(&sh).0);
+}
+
+/// OpenLoop's stall-safe base duty is a ceiling, so it stays on the
+/// stored resistance, which a warm winding only ever exceeds: with
+/// `r_hat` at 8725 the base is still the 40-count limit through 2.0, 80
+/// vcounts of the 3000 rail.
+#[test]
+fn the_stall_safe_open_loop_duty_stays_on_the_stored_resistance() {
+    let sh = Shared::new();
+    let k = warm_blind_rig(&sh);
+    assert_eq!(r_hat(&sh), 8725);
+    let cold = q_mul(80, k.cmd.vbus_recip_q15 as i32, 15);
+    assert_eq!((k.cmd.ol_base_q15 as i32, cold), (873, 873));
 }
 
 #[test]
@@ -2516,12 +2808,12 @@ fn bemf_boxcar_lands_on_the_closed_form_after_20_ticks() {
     let sh = Shared::new();
     drive_setup(&sh);
     let mut k = kernel();
-    // from the OBSERVER phase after the slew every tick measures duty
-    // 8000: drive_ticks 293, vdiff 2960, i 100. The half closed 10 ticks
-    // later is the first clean one, 20 ticks pairs it with a second, and the
-    // PUBLISH phase after it lands the boxcar.
+    // from the CONTROL phase after the slew every tick measures duty
+    // 8000: drive_ticks 293, vdiff 2960, i 100. The half the SPEED phase
+    // closes 10 ticks later is the first clean one, 20 ticks pairs it with
+    // a second, and the PUBLISH phase after it lands the boxcar.
     settle(&mut k, &sh, frame(2000, BIAS + 100));
-    run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::OBSERVER + 1);
+    run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::CONTROL);
     for _ in 0..20 {
         k.on_scan(frame(2000, BIAS + 100), &sh);
     }
@@ -2535,11 +2827,13 @@ fn bemf_boxcar_lands_on_the_closed_form_after_20_ticks() {
     assert!((got - expect).abs() <= 1, "got {got} expect {expect}");
     assert_eq!(got, 8363, "pin");
     // torque off lands at the next CONTROL phase, which still measures the
-    // last drive; the OBSERVER tick after it measures sub-floor, so the half
-    // it closes voids, and the PUBLISH phase after that drops to 0
+    // last drive; the tick after it measures sub-floor, in the half that
+    // period's SPEED phase closes, so the boxcar the PUBLISH phase lands in
+    // between is the clean one closed ahead of the edge, and the next
+    // period's PUBLISH drops to 0
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = false);
-    for _ in 0..DECIM_MED - 1 {
+    for _ in 0..2 * DECIM_MED - 1 {
         k.on_scan(frame(2000, BIAS + 100), &sh);
     }
     assert_eq!(
@@ -2569,7 +2863,9 @@ fn bemf_floor_voids_the_observer_and_keeps_the_differential() {
         );
         settle(&mut k, &sh, frame(2000, BIAS + 100));
         run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::OBSERVER + 1);
-        for _ in 0..20 {
+        // the slew ran under the floor: the start-up half, then the
+        // boxcar's two
+        for _ in 0..30 {
             k.on_scan(frame(2000, BIAS + 100), &sh);
         }
         run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::PUBLISH + 1);
@@ -2582,44 +2878,631 @@ fn bemf_floor_voids_the_observer_and_keeps_the_differential() {
     }
 }
 
+/// A back-EMF row as the fast half summed it: the width, the terminal
+/// differential and the current of a tick's window.
+type BemfRow = (u32, Option<i32>, Option<i32>);
+
+/// The back-EMF chain with the half's close on the OBSERVER tick itself,
+/// ahead of the blend.
+struct CloseAtObserver {
+    obs: bemf::BemfObs,
+    blend: OmegaBlend,
+    boxcar: Option<i32>,
+    /// The duty that drove the last row sampled.
+    duty: i16,
+}
+
+impl CloseAtObserver {
+    fn new() -> Self {
+        Self {
+            obs: bemf::BemfObs::new(),
+            blend: OmegaBlend::new(),
+            boxcar: None,
+            duty: 0,
+        }
+    }
+
+    fn sample(&mut self, (ticks, vdiff, i): BemfRow, duty: i16) {
+        self.obs.sample(ticks, vdiff, i);
+        self.duty = duty;
+    }
+
+    /// The kernel's close on the operands this tick reads and the duty of
+    /// the half's last row, then the blend on the kernel's own observer
+    /// speed.
+    fn observe(&mut self, k: &Kernel<FakeIo>, sh: &Shared) -> i32 {
+        self.boxcar = self.obs.close(
+            self.duty,
+            r_hat(sh),
+            k.cfg.motor.recip_ke_q,
+            TIMING.recip_arr_q24,
+        );
+        self.blend
+            .step(self.boxcar, self.obs.flipped(), k.medium.fusion.omega_q16())
+    }
+}
+
+/// The boxcar closes on SPEED, two ticks ahead of the OBSERVER that reads
+/// it, and its place changes nothing else: the speed OBSERVER hands on and
+/// the boxcar PUBLISH lands are the ones a close on the OBSERVER tick
+/// itself gives on the same rows two ticks late, with the resistance and
+/// the Ke reciprocal as that tick reads them. A half is still ten rows,
+/// each in one half: the rows of phases 0 to 9 of one period. The same
+/// close on the rows as they come hands on another speed, so the two
+/// ticks show. The plant runs up, reverses, crawls under the floors and
+/// stops, a 160-tick back-EMF floor over the 100-tick windows, with a
+/// resistance and a Ke write landing mid run.
 #[test]
-fn velocity_feedback_switches_to_the_bemf_and_back() {
+fn the_observer_reads_the_boxcar_speed_closed_two_ticks_ahead() {
+    const BEMF_FLOOR: u16 = 160;
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Velocity;
+        t.config.pos_soft.pos_max_soft_counts = 1_000_000;
+    });
+    let mut k = Kernel::new(
+        FakeIo {
+            sensors: FakeSensors,
+            motor: FakeMotor { last: None },
+        },
+        KernelTiming {
+            bemf_min_ticks: BEMF_FLOOR,
+            ..TIMING
+        },
+    );
+    let mut plant = Plant::new(2000);
+    let (mut late, mut now) = (CloseAtObserver::new(), CloseAtObserver::new());
+    // ahead of the first tick no window read
+    let mut held: [(BemfRow, i16); 2] = [((0, None, None), 0); 2];
+    let (mut boxcars, mut voids, mut moved) = (0u32, 0u32, 0u32);
+    let mut sources = [false; 2];
+    let mut void_at = [false; DECIM_MED as usize];
+    for tick in 0..9000u32 {
+        match tick {
+            0 => sh
+                .table
+                .with_mut(|t| t.control.lifecycle.goal_velocity = 2500),
+            3000 => sh
+                .table
+                .with_mut(|t| t.control.lifecycle.goal_velocity = -2500),
+            4003 => write_config(&sh, |t| {
+                t.calib.motor.r_q12 = 7000;
+                t.calib.motor.recip_ke_q = 15 << 10;
+            }),
+            6000 => sh
+                .table
+                .with_mut(|t| t.control.lifecycle.goal_velocity = 200),
+            8000 => {
+                sh.table
+                    .with_mut(|t| t.control.lifecycle.torque_enable = false);
+                // the edge lands on this tick's CONTROL and clears the blend
+                late.blend.reset();
+                now.blend.reset();
+            }
+            _ => {}
+        }
+        let next = k.phase;
+        let drove = k.fast.duty_q15;
+        let f = plant.step(drove);
+        k.on_scan(f, &sh);
+        let t = tick_block(&sh);
+        let width = t.duty_ticks.unsigned_abs() as u32;
+        let row: BemfRow = (
+            width,
+            (t.tick_flags & tick_flag::V_VALID != 0 && width >= BEMF_FLOOR as u32)
+                .then_some(t.vdiff_counts as i32),
+            (t.tick_flags & tick_flag::I_VALID != 0).then_some(t.i_tick_counts as i32),
+        );
+        void_at[next as usize] |= width != 0 && (row.1.is_none() || row.2.is_none());
+        late.sample(held[0].0, held[0].1);
+        held = [held[1], (row, drove)];
+        now.sample(row, drove);
+        if next == phase::OBSERVER {
+            let speed = late.observe(&k, &sh);
+            assert_eq!(k.medium.omega_hat, speed, "tick {tick}");
+            moved += (now.observe(&k, &sh) != speed) as u32;
+            sources[late.boxcar.is_some() as usize] = true;
+            match late.boxcar {
+                Some(_) => boxcars += 1,
+                None => voids += 1,
+            }
+        }
+        if next == phase::PUBLISH {
+            let boxcar = bemf::omega_cps_i16(late.boxcar.unwrap_or(0));
+            let published = sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps);
+            assert_eq!(published, boxcar, "tick {tick}");
+            let src = sh.table.with(|t| t.telemetry.mode.omega_hat_src);
+            assert_eq!(src, late.boxcar.is_some() as u8, "tick {tick}");
+        }
+    }
+    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.cfg.motor.r_q12, 7000, "the write was taken");
+    assert!(
+        boxcars > 300 && voids > 300,
+        "{boxcars} boxcars, {voids} voids"
+    );
+    assert_eq!(sources, [true; 2], "both sources fed the loop");
+    assert_eq!(
+        void_at, [true; DECIM_MED as usize],
+        "a void row on every phase"
+    );
+    assert!(moved > 0, "a close on the OBSERVER tick reads the same");
+}
+
+/// The back-EMF row the fast half just summed, off the tick block: no
+/// differential under the back-EMF `floor`.
+fn bemf_row(sh: &Shared, floor: u16) -> BemfRow {
+    let t = tick_block(sh);
+    let width = t.duty_ticks.unsigned_abs() as u32;
+    (
+        width,
+        (t.tick_flags & tick_flag::V_VALID != 0 && width >= floor as u32)
+            .then_some(t.vdiff_counts as i32),
+        (t.tick_flags & tick_flag::I_VALID != 0).then_some(t.i_tick_counts as i32),
+    )
+}
+
+/// The kernel's rows through the plain pairing of two valid halves, with
+/// the valid halves in a row counted beside it.
+struct PlainPairing {
+    obs: bemf::BemfObs,
+    valid: bool,
+    run: u32,
+}
+
+impl PlainPairing {
+    fn new() -> Self {
+        Self {
+            obs: bemf::BemfObs::new(),
+            valid: true,
+            run: 0,
+        }
+    }
+
+    fn sample(&mut self, (ticks, vdiff, i): BemfRow) {
+        self.valid &= vdiff.is_some() && i.is_some();
+        self.obs.sample(ticks, vdiff, i);
+    }
+
+    /// The plain boxcar at this close, and the valid halves in a row up to
+    /// and with the one it closes.
+    fn close(&mut self, k: &Kernel<FakeIo>, sh: &Shared) -> (Option<i32>, u32) {
+        self.run = if self.valid { self.run + 1 } else { 0 };
+        self.valid = true;
+        let boxcar = self
+            .obs
+            .close_half(r_hat(sh), k.cfg.motor.recip_ke_q, TIMING.recip_arr_q24);
+        (boxcar, self.run)
+    }
+}
+
+/// A plant held still: the taps and the shunt follow the duty's sign and
+/// size, the pot stays.
+fn held_plant() -> Plant {
+    Plant {
+        frozen: true,
+        ..Plant::new(2000)
+    }
+}
+
+/// One tick of `plant` under the duty that drives its window; the phase
+/// the tick ran.
+fn plant_tick(k: &mut Kernel<FakeIo>, sh: &Shared, plant: &mut Plant) -> u8 {
+    let ran = k.phase;
+    let f = plant.step(k.fast.duty_q15);
+    k.on_scan(f, sh);
+    ran
+}
+
+/// A boxcar waits out the start-up half: the first rows of a drive read
+/// fast while the current rises, so the close hands on a boxcar only when
+/// the half ahead of its two was valid as well. From rest the second valid
+/// half closes a boxcar under the plain pairing and none here; from the
+/// third on the two are the same boxcar. The slew crosses a swept back-EMF
+/// floor, so the drive's first valid row lands on every phase, and the
+/// first boxcar starts 10 to 19 rows behind it.
+#[test]
+fn a_boxcar_waits_out_the_startup_half() {
+    let mut held_off = [false; 2 * DECIM_MED as usize];
+    for floor in 100..=160u16 {
+        let sh = Shared::new();
+        drive_setup(&sh);
+        let mut k = Kernel::new(
+            FakeIo {
+                sensors: FakeSensors,
+                motor: FakeMotor { last: None },
+            },
+            KernelTiming {
+                bemf_min_ticks: floor,
+                ..TIMING
+            },
+        );
+        let mut plant = held_plant();
+        let mut plain = PlainPairing::new();
+        let mut first_valid = None;
+        let mut boxcars = 0;
+        for tick in 0..120u32 {
+            let ran = plant_tick(&mut k, &sh, &mut plant);
+            let row = bemf_row(&sh, floor);
+            if row.1.is_some() && row.2.is_some() {
+                first_valid.get_or_insert(tick);
+            } else {
+                assert_eq!(first_valid, None, "floor {floor}: a void row in the drive");
+            }
+            plain.sample(row);
+            if ran != phase::SPEED {
+                continue;
+            }
+            let (pair, run) = plain.close(&k, &sh);
+            let got = k.medium.omega_bemf;
+            match run {
+                0 | 1 => assert_eq!((got, pair), (None, None), "floor {floor} tick {tick}"),
+                2 => {
+                    assert!(pair.is_some(), "floor {floor}: the plain pairing reads");
+                    assert_eq!(got, None, "floor {floor}: the start-up boxcar");
+                }
+                _ => {
+                    assert!(got.is_some(), "floor {floor} tick {tick}");
+                    assert_eq!(got, pair, "floor {floor} tick {tick}");
+                    if boxcars == 0 {
+                        // the boxcar's twenty rows end on this tick
+                        let start = tick + 1 - bemf::BOXCAR_TICKS as u32;
+                        held_off[(start - first_valid.unwrap()) as usize] = true;
+                    }
+                    boxcars += 1;
+                }
+            }
+        }
+        assert!(boxcars > 4, "floor {floor}: {boxcars} boxcars");
+    }
+    let want: [bool; 2 * DECIM_MED as usize] = core::array::from_fn(|n| n >= DECIM_MED as usize);
+    assert_eq!(held_off, want, "rows held off, each of 10 to 19");
+}
+
+/// The next SPEED close on `plant`: the boxcar it handed on, and whether
+/// it saw the drive flip.
+fn to_close(k: &mut Kernel<FakeIo>, sh: &Shared, plant: &mut Plant) -> (Option<i32>, bool) {
+    while plant_tick(k, sh, plant) != phase::SPEED {}
+    (k.medium.omega_bemf, k.fast.bemf.flipped())
+}
+
+/// A half that holds a drive flip is void, and the next is a start-up
+/// half. An OpenLoop reversal restarts at the window floor on the other
+/// side, so every row through it reads and the plain pairing closes a
+/// boxcar on rows of both signs. Here the close that sees the duty's sign
+/// differ from the last close's hands on nothing and flags the flip for
+/// that one period; the two closes behind it hand on nothing, and from the
+/// third on the boxcar is the plain pairing's again, down to the speed the
+/// other way.
+#[test]
+fn a_half_that_holds_a_drive_flip_is_void() {
+    const FROM: u32 = 200;
     let sh = Shared::new();
     drive_setup(&sh);
     let mut k = kernel();
+    let mut plant = Plant::new(2000);
+    let mut plain = PlainPairing::new();
+    let mut closes: heapless::Vec<(Option<i32>, bool, Option<i32>), 64> = heapless::Vec::new();
+    let mut signs = [false; 2];
+    let mut flip_at = None;
+    for tick in 0..700u32 {
+        if tick == 300 {
+            sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -8000);
+        }
+        let ran = plant_tick(&mut k, &sh, &mut plant);
+        let row = bemf_row(&sh, 0);
+        plain.sample(row);
+        signs[(tick_block(&sh).duty_ticks < 0) as usize] = true;
+        if tick >= FROM {
+            assert!(row.1.is_some() && row.2.is_some(), "tick {tick}: {row:?}");
+        }
+        if ran != phase::SPEED {
+            continue;
+        }
+        let (pair, _) = plain.close(&k, &sh);
+        if tick >= FROM + DECIM_MED as u32 {
+            if signs == [true; 2] {
+                assert_eq!(flip_at.replace(closes.len()), None, "one flip");
+            }
+            closes
+                .push((k.medium.omega_bemf, k.fast.bemf.flipped(), pair))
+                .unwrap();
+        }
+        signs = [false; 2];
+    }
+    let at = flip_at.expect("a half held both signs");
+    assert!(
+        at >= 5 && closes.len() > at + 20,
+        "{at} of {}",
+        closes.len()
+    );
+    for (n, &(got, flipped, pair)) in closes.iter().enumerate() {
+        assert!(pair.is_some(), "close {n}: the plain pairing reads");
+        assert_eq!(flipped, n == at, "close {n}");
+        let want = if (at..at + 3).contains(&n) {
+            None
+        } else {
+            pair
+        };
+        assert_eq!(got, want, "close {n}");
+    }
+    assert!(closes[at - 1].0 > Some(1000), "{:?}", closes[at - 1]);
+    let last = closes[closes.len() - 1];
+    assert!(last.0.is_some_and(|w| w < -1000), "{last:?}");
+}
+
+/// A zero duty drives nothing and has no sign: a close on it is no flip,
+/// and it leaves the sign a later drive is compared with at the last one
+/// that drove. A first drive, either way, flips nothing; a drive that
+/// stops and resumes the same way flips nothing; one that stops and
+/// resumes the other way flips once, on the first close that drives. The
+/// resumed drive's first boxcar comes on the same close either way: the
+/// half the drive resumes in holds a zero row, so it is void already.
+#[test]
+fn a_zero_duty_has_no_sign_to_flip() {
+    let goal = |sh: &Shared, duty: i16| sh.table.with_mut(|t| t.control.lifecycle.goal_duty = duty);
+    for first in [8000i16, -8000] {
+        let sh = Shared::new();
+        drive_setup(&sh);
+        goal(&sh, first);
+        let mut k = kernel();
+        let mut plant = Plant::new(2000);
+        let mut last = None;
+        for n in 0..20 {
+            let (got, flipped) = to_close(&mut k, &sh, &mut plant);
+            assert!(!flipped, "first drive {first}, close {n}");
+            last = got;
+        }
+        assert_eq!(last.map(i32::signum), Some(first.signum() as i32));
+        let mut waits = [0u32; 2];
+        for (leg, resume) in [first, -first].into_iter().enumerate() {
+            goal(&sh, 0);
+            for n in 0..20 {
+                let (got, flipped) = to_close(&mut k, &sh, &mut plant);
+                assert!(!flipped, "{first} to zero, close {n}");
+                assert!(n < 1 || got.is_none(), "{first} to zero, close {n}");
+            }
+            assert_eq!(k.fast.duty_q15, 0);
+            goal(&sh, resume);
+            let mut flips: heapless::Vec<u32, 20> = heapless::Vec::new();
+            let mut first_boxcar = None;
+            for n in 0..20 {
+                let (got, flipped) = to_close(&mut k, &sh, &mut plant);
+                if flipped {
+                    flips.push(n).unwrap();
+                }
+                if got.is_some() {
+                    first_boxcar.get_or_insert(n);
+                }
+                last = got;
+            }
+            let want: &[u32] = if resume == first { &[] } else { &[0] };
+            assert_eq!(flips.as_slice(), want, "{first} then {resume}");
+            assert_eq!(last.map(i32::signum), Some(resume.signum() as i32));
+            waits[leg] = first_boxcar.expect("the resumed drive reads");
+        }
+        assert_eq!(waits, [3; 2], "first drive {first}");
+    }
+}
+
+/// What the loop's speed carries over the observer's: the blend's lead.
+fn lead(k: &Kernel<FakeIo>) -> i32 {
+    k.medium.omega_hat - k.medium.fusion.omega_q16()
+}
+
+/// FAST ticks for the blend's standing part to form on a boxcar every
+/// period: sixteen of its corners.
+const STANDING_FORM_TICKS: u32 = (16 << omega_blend::D_SHIFT) * DECIM_MED as u32;
+
+/// The loop's speed is the observer's plus the boxcar's fast part, and
+/// `omega_hat_src` says whether a boxcar fed it this period. An OpenLoop
+/// drive over a still pot, so the boxcar reads thousands of c/s over the
+/// observer. Until a boxcar closes the loop reads the observer bit for bit
+/// and the source reads 0. The first boxcar moves the loop's speed a
+/// quarter of its gap, and that period's PUBLISH lands the loop's speed,
+/// the source at 1 and the boxcar as it closed. Once the standing part
+/// has formed, under a boxcar still 8363 c/s over the observer, the loop
+/// reads within 16 c/s of the observer and the standing part within 16 c/s
+/// of the gap, both as means over the blend's last corner of periods, since
+/// on this still pot the observer's speed alternates period to period. The
+/// torque edge clears the blend; the boxcar closed ahead of the edge still
+/// feeds once, so the next enable edge has a standing part to clear, and
+/// with no boxcar left the loop reads the observer bit for bit again.
+#[test]
+fn the_loops_speed_is_the_observers_plus_the_boxcars_fast_part() {
+    let sh = Shared::new();
+    drive_setup(&sh);
+    let mut k = kernel();
+    let f = frame(2000, BIAS + 100);
     let published = |sh: &Shared| {
         sh.table.with(|t| {
             (
                 t.telemetry.estimates.omega_hat_cps,
                 t.telemetry.mode.omega_hat_src,
+                t.telemetry.estimates.omega_bemf_cps,
             )
         })
     };
-    // the fourth clean boxcar flips the source; until then the published
-    // source is the observer
     let mut n = 0;
-    while k.medium.omega_sw.source() != OmegaSource::Bemf {
-        k.on_scan(frame(2000, BIAS + 100), &sh);
-        assert_eq!(published(&sh).1, 0);
+    while k.medium.omega_bemf.is_none() {
+        k.on_scan(f, &sh);
+        assert_eq!(lead(&k), 0, "tick {n}");
+        assert_eq!(published(&sh).1, 0, "tick {n}");
         n += 1;
-        assert!(n < 100, "the source never flipped");
+        assert!(n < 100, "no boxcar closed");
     }
-    // the PUBLISH phase lands it
-    run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::PUBLISH + 1);
-    let bemf = sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps) as i32;
-    assert!(bemf > 0);
-    assert_eq!(published(&sh), (bemf << 16, 1));
-    // torque off lands at the next CONTROL phase; the half the OBSERVER
-    // phase after it closes voids, and the source rides the held boxcar
-    // through that one result, then falls back at the next period's void
+    let boxcar = k.medium.omega_bemf.unwrap();
+    run_to(&mut k, &sh, f, phase::OBSERVER + 1);
+    let gap = (boxcar << 16) - k.medium.fusion.omega_q16();
+    assert!(gap > 1000 << 16, "a gap of {} c/s", gap >> 16);
+    assert!(
+        lead(&k) <= gap / 4 + (1 << 16) && lead(&k) > gap / 4 - gap / 64,
+        "the first boxcar moved the loop {} of {gap}",
+        lead(&k)
+    );
+    run_to(&mut k, &sh, f, phase::PUBLISH + 1);
+    assert_eq!(published(&sh), (k.medium.omega_hat, 1, boxcar as i16));
+
+    let corner = 1u32 << omega_blend::D_SHIFT;
+    let (mut leads, mut gaps) = (0i64, 0i64);
+    for n in 0..STANDING_FORM_TICKS {
+        let ran = k.phase;
+        k.on_scan(f, &sh);
+        if ran == phase::OBSERVER && n >= STANDING_FORM_TICKS - corner * DECIM_MED as u32 {
+            leads += lead(&k) as i64;
+            gaps += ((8363 << 16) - k.medium.fusion.omega_q16()) as i64;
+        }
+    }
+    assert_eq!(published(&sh).1, 1);
+    assert_eq!(published(&sh).2, 8363);
+    let lead_mean = leads / corner as i64;
+    assert!(lead_mean.abs() < 16 << 16, "a mean lead of {lead_mean}");
+    let standing = k.medium.omega_blend.standing_q16() as i64;
+    let gap = gaps / corner as i64;
+    assert!(
+        (standing - gap).abs() < 16 << 16,
+        "{standing} of a mean gap {gap}"
+    );
+
+    // torque off lands on the next CONTROL
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = false);
-    k.on_scan(frame(2000, BIAS + 100), &sh);
-    run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::PUBLISH + 1);
-    assert_eq!(published(&sh), (bemf << 16, 1));
-    k.on_scan(frame(2000, BIAS + 100), &sh);
-    run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::PUBLISH + 1);
-    assert_eq!(published(&sh), (k.medium.fusion.omega_q16(), 0));
+    run_to(&mut k, &sh, f, phase::CONTROL);
+    k.on_scan(f, &sh);
+    let cleared = |k: &Kernel<FakeIo>| {
+        (
+            k.medium.omega_blend.standing_q16(),
+            k.medium.omega_blend.lead_q16(),
+        )
+    };
+    assert_eq!(cleared(&k), (0, 0), "the torque edge");
+    periods(&mut k, &sh, f, 80);
+    assert_eq!(published(&sh), (k.medium.fusion.omega_q16(), 0, 0));
+    assert_eq!(lead(&k), 0);
+    assert_ne!(
+        k.medium.omega_blend.standing_q16(),
+        0,
+        "the boxcar closed ahead of the edge fed once"
+    );
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+    run_to(&mut k, &sh, f, phase::CONTROL);
+    k.on_scan(f, &sh);
+    assert_eq!(cleared(&k), (0, 0), "the enable edge");
+}
+
+/// The park clears the blend with the velocity loop's integrator. A
+/// position step on the plant forms a standing part on the way; from the
+/// first parked VELOCITY on, every parked period leaves it and the lead at
+/// zero, so the loop that leaves the park starts on the observer alone.
+#[test]
+fn the_park_clears_the_blend() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.goal_position = 3000;
+        t.config.fault_cfg.pos_error_counts = u16::MAX;
+        t.config.fusion.l3_q88 = 256;
+        t.config.loop_position.p_kp_q88 = 1024;
+    });
+    let mut k = kernel();
+    let mut plant = Plant::new(1000);
+    let (mut formed, mut fed, mut parked) = (0i32, 0u32, 0u32);
+    for tick in 0..40_000u32 {
+        let ran = plant_tick(&mut k, &sh, &mut plant);
+        let (standing, c) = (
+            k.medium.omega_blend.standing_q16(),
+            k.medium.omega_blend.lead_q16(),
+        );
+        if k.medium.life != phases::Life::Parked {
+            formed = formed.max(standing.abs());
+            fed += (ran == phase::OBSERVER && k.medium.omega_bemf.is_some()) as u32;
+        } else if ran == phase::VELOCITY {
+            assert_eq!((standing, c), (0, 0), "tick {tick}");
+            parked += 1;
+        }
+    }
+    assert_eq!(k.faults.mask(), 0);
+    assert!(fed > 100, "{fed} boxcars fed the move");
+    assert!(formed > 16 << 16, "a standing part of {formed} on the way");
+    assert!(parked > 1000, "{parked} parked periods");
+}
+
+/// The standing part turns at the OBSERVER behind a drive flip. A still
+/// plant whose shunt reads 20 counts under the winding's, so the boxcar
+/// reads over 500 c/s along the drive over a pot that stays. Driven one
+/// way the standing part forms at that gap. Through an OpenLoop reversal
+/// the close flags one flip, the OBSERVER behind it negates the standing
+/// part, bit for bit, and the boxcars of the drive the other way, as far
+/// the other side of the observer, move the loop's speed under 16 c/s off
+/// it; a standing part that kept its sign would hand it most of twice the
+/// gap.
+#[test]
+fn the_standing_part_turns_at_the_observer_behind_a_flip() {
+    const SHORT: u16 = 20;
+    let sh = Shared::new();
+    drive_setup(&sh);
+    sh.table.with_mut(|t| {
+        // under the continuous rating on this plant, so the press stays out
+        t.control.lifecycle.goal_duty = 5000;
+        // no model: the observer reads the still pot at rest, where the
+        // rig's would read the held current as a speed for a second
+        t.calib.motor.b_i_q313 = 0;
+    });
+    let mut k = kernel();
+    let mut plant = held_plant();
+    let mut tick = |k: &mut Kernel<FakeIo>| {
+        let ran = k.phase;
+        let duty = k.fast.duty_q15;
+        let mut f = plant.step(duty);
+        if duty != 0 {
+            // the winding's current at this plant's 2.0 vcounts a count,
+            // the same size either way round, less the shortfall
+            let i = (duty.unsigned_abs() as u32 * plant.vbus as u32) >> 16;
+            f.current = BIAS + i as u16 - SHORT;
+        }
+        k.on_scan(f, &sh);
+        ran
+    };
+    let boxcar = |sh: &Shared| sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps) as i32;
+    for _ in 0..STANDING_FORM_TICKS {
+        tick(&mut k);
+    }
+    let formed = k.medium.omega_blend.standing_q16();
+    let over = boxcar(&sh);
+    assert!(over > 500, "a boxcar of {over}");
+    assert!((formed - (over << 16)).abs() < 16 << 16, "{formed}");
+    assert!(lead(&k).abs() < 16 << 16, "a lead of {}", lead(&k));
+
+    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -5000);
+    let (mut flips, mut worst, mut fed) = (0u32, 0i32, 0u32);
+    let mut before = None;
+    for n in 0..4000u32 {
+        let ran = tick(&mut k);
+        worst = worst.max(lead(&k).abs());
+        if ran == phase::SPEED && k.fast.bemf.flipped() {
+            flips += 1;
+            before = Some(k.medium.omega_blend.standing_q16());
+        }
+        if ran == phase::OBSERVER {
+            if let Some(d) = before.take() {
+                assert!(d > 0, "tick {n}: {d}");
+                assert_eq!(k.medium.omega_blend.standing_q16(), -d, "tick {n}");
+            }
+            fed += (flips == 1 && k.medium.omega_bemf.is_some()) as u32;
+        }
+    }
+    assert_eq!(flips, 1);
+    assert!(fed > 300, "{fed} boxcars the other way");
+    assert!(
+        (boxcar(&sh) + over).abs() <= 16,
+        "a boxcar of {}",
+        boxcar(&sh)
+    );
+    assert!(worst < 16 << 16, "the loop's speed moved {worst} off");
 }
 
 // --- Current-loop feedforward ---------------------------------------------
@@ -2671,6 +3554,32 @@ fn ke_feedforward_rides_the_profile_never_an_estimate() {
 
 // --- Closed-loop plant ----------------------------------------------------
 
+/// `Plant::step` per FAST tick: the duty adds `duty * PLANT_DUTY_GAIN >> 15`
+/// c/s, omega decays by `omega >> PLANT_DECAY_SHIFT`, Coulomb friction takes
+/// `PLANT_COULOMB_CPS` toward zero; the winding reads back-EMF
+/// `omega >> PLANT_KE_SHIFT` vcounts over R = `1 << PLANT_R_SHIFT` vcounts
+/// per ccount, on a `PLANT_VBUS` rail.
+const PLANT_DUTY_GAIN: u32 = 200;
+const PLANT_DECAY_SHIFT: u32 = 6;
+const PLANT_COULOMB_CPS: u32 = 8;
+const PLANT_KE_SHIFT: u32 = 4;
+const PLANT_R_SHIFT: u32 = 1;
+const PLANT_VBUS: u16 = 3000;
+
+/// `Plant::step` in the kernel's motion model, current counts per MEDIUM
+/// tick. The duty term is `DUTY_GAIN * (R i + e) / VBUS`, so per FAST tick
+/// omega gains `B_f i` with `B_f = DUTY_GAIN R / VBUS` and loses
+/// `(2^-DECAY_SHIFT - DUTY_GAIN 2^-KE_SHIFT / VBUS) omega + COULOMB_CPS`:
+/// B is `DECIM_MED` of `B_f`, the frictions are their c/s terms over `B_f`.
+const PLANT_B_I_Q313: u16 = (((PLANT_DUTY_GAIN << PLANT_R_SHIFT) * DECIM_MED as u32 * 8192
+    + PLANT_VBUS as u32 / 2)
+    / PLANT_VBUS as u32) as u16;
+const PLANT_FRIC_FC_COUNTS: u16 =
+    (PLANT_COULOMB_CPS * PLANT_VBUS as u32 / (PLANT_DUTY_GAIN << PLANT_R_SHIFT)) as u16;
+const PLANT_FRIC_FV_Q016: u16 = (((PLANT_VBUS as u32) << 16)
+    / (PLANT_DUTY_GAIN << (PLANT_DECAY_SHIFT + PLANT_R_SHIFT))
+    - (1 << (16 - PLANT_KE_SHIFT - PLANT_R_SHIFT))) as u16;
+
 /// Crude integer plant in the identification-model shape:
 /// `omega[k+1] = a*omega[k] + b*duty - coulomb`, theta integrates, pot =
 /// theta >> 16 clamped 0..4095, `i = (duty*vbus>>15 - ke*omega)/R`. Units
@@ -2687,29 +3596,29 @@ impl Plant {
         Self {
             theta_q16: (pos as i64) << 16,
             omega_cps: 0,
-            vbus: 3000,
+            vbus: PLANT_VBUS,
             frozen: false,
         }
     }
 
-    /// One FAST tick: a = 1 - 1/64, b*duty = duty*200>>15, coulomb 8 c/s
-    /// toward zero; frozen = hard wall (theta pinned, omega 0).
+    /// One FAST tick; frozen = hard wall (theta pinned, omega 0).
     fn step(&mut self, duty: i16) -> SensorFrame {
         if self.frozen {
             self.omega_cps = 0;
         } else {
-            self.omega_cps += ((duty as i32 * 200) >> 15) - (self.omega_cps >> 6);
+            self.omega_cps += ((duty as i32 * PLANT_DUTY_GAIN as i32) >> 15)
+                - (self.omega_cps >> PLANT_DECAY_SHIFT);
+            let coulomb = PLANT_COULOMB_CPS as i32;
             if self.omega_cps > 0 {
-                self.omega_cps = (self.omega_cps - 8).max(0);
+                self.omega_cps = (self.omega_cps - coulomb).max(0);
             } else {
-                self.omega_cps = (self.omega_cps + 8).min(0);
+                self.omega_cps = (self.omega_cps + coulomb).min(0);
             }
             self.theta_q16 += ((self.omega_cps as i64) << 16) / 20_000;
         }
         let pos = (self.theta_q16 >> 16).clamp(0, 4095) as u16;
-        // ke = 1/16 vcounts per c/s, R = 2 vcounts/ccount
         let v = (duty as i32 * self.vbus as i32) >> 15;
-        let i = (v - (self.omega_cps >> 4)) >> 1;
+        let i = (v - (self.omega_cps >> PLANT_KE_SHIFT)) >> PLANT_R_SHIFT;
         let mag = if duty >= 0 { i } else { -i };
         let sample = (BIAS as i32 + mag).clamp(0, 4095) as u16;
         let (va, vb) = if duty >= 0 {
@@ -2743,6 +3652,71 @@ fn run_plant(k: &mut Kernel<FakeIo>, sh: &Shared, plant: &mut Plant, ticks: u32)
     }
 }
 
+/// The seed is the plant it drives: a held rotor's current pins R, the
+/// steady current and speed at two duties pin Ke and the Coulomb and
+/// viscous terms, one MEDIUM tick's rise from rest pins B. Both duties make
+/// a whole c/s drive term, so the plant's truncation stays out of the
+/// steady state.
+#[test]
+fn the_seeds_motor_model_is_the_plants() {
+    let sh = Shared::new();
+    seed(&sh);
+    let m = sh.table.with(|t| t.calib.motor);
+    let r = m.r_q12 as f64 / 4096.0;
+    let ke = m.ke_vpc_q as f64 / 4096.0;
+    let recip = m.recip_ke_q as f64 / 1024.0;
+    let fric =
+        |omega: i32| m.fric_fc_counts as f64 + m.fric_fv_q016 as f64 * omega as f64 / 65536.0;
+    let current = |f: SensorFrame| f.current as i32 - BIAS as i32;
+    for duty in [4096i16, 8192] {
+        let v = ((duty as i32 * PLANT_VBUS as i32) >> 15) as f64;
+        let mut p = held_plant();
+        let held = current(p.step(duty));
+        assert!(
+            (held as f64 - v / r).abs() <= 1.0,
+            "duty {duty}: held {held} counts, the model {:.1}",
+            v / r
+        );
+
+        let mut p = Plant::new(0);
+        let mut i = 0;
+        for _ in 0..20_000 {
+            i = current(p.step(duty));
+        }
+        let model = fric(p.omega_cps);
+        assert!(
+            (i as f64 - model).abs() <= 1.0,
+            "duty {duty}: steady {i} counts at {} c/s, the model holds {model:.1}",
+            p.omega_cps
+        );
+        let e = v - r * i as f64;
+        assert!(
+            (ke * p.omega_cps as f64 - e).abs() <= 1.0,
+            "duty {duty}: {e} vcounts of back-EMF at {} c/s",
+            p.omega_cps
+        );
+        assert!(
+            (recip * e - p.omega_cps as f64).abs() <= recip,
+            "duty {duty}: {e} vcounts of back-EMF read {:.0} c/s at {} c/s",
+            recip * e,
+            p.omega_cps
+        );
+
+        let mut p = Plant::new(0);
+        let mut model = 0.0;
+        for _ in 0..DECIM_MED {
+            let omega = p.omega_cps;
+            let i = current(p.step(duty));
+            model += m.b_i_q313 as f64 / 8192.0 * (i as f64 - fric(omega)) / DECIM_MED as f64;
+        }
+        let rise = p.omega_cps as f64;
+        assert!(
+            (model - rise).abs() <= rise / 16.0,
+            "duty {duty}: one MEDIUM tick from rest rose {rise} c/s, the model {model:.1}"
+        );
+    }
+}
+
 #[test]
 fn position_step_settles_without_limit_cycle() {
     let sh = Shared::new();
@@ -2752,9 +3726,7 @@ fn position_step_settles_without_limit_cycle() {
         t.control.lifecycle.goal_position = 3000;
         // the plant/gain pair is qualitative; keep the tracking screen out
         t.config.fault_cfg.pos_error_counts = u16::MAX;
-        // this plant accelerates far beyond what the (deliberately
-        // degenerate) b_i predict explains, so a large l3 rails tau_d into
-        // the collision trip on every ramp; keep it gentle here
+        // a gentle tau_d loop gain (l3 * B)
         t.config.fusion.l3_q88 = 256;
         // tighter position loop so the post-profile residual closes inside
         // the run instead of creeping on a 1 s time constant
@@ -2984,7 +3956,7 @@ fn parks(sh: &Shared, raw: u16, goal: i32) -> bool {
         k.on_scan(frame(raw, BIAS), sh);
     }
     assert_eq!(k.faults.mask(), 0);
-    k.medium.hold
+    k.medium.life == phases::Life::Parked
 }
 
 /// Local gain 26/16 over raw 1600..2240: raw 1924 linearizes to 2126.5,
@@ -3268,7 +4240,7 @@ fn observer_measures_what_pos_q4_reads() {
         for raw in 0..=4095u16 {
             let pos = phases::pos_q4(&sh, live, raw);
             k.medium.fusion.seed(pos);
-            k.medium.observe(raw, &k.cfg, &sh, &mut k.fast);
+            k.medium.observe(raw, &k.cfg, &sh, &k.fast);
             assert_eq!(
                 k.medium.fusion.theta_q16(),
                 FusionObs::seed_theta_q16(pos),
@@ -3584,14 +4556,14 @@ fn parked_for(sh: &Shared, after: u32) -> Kernel<FakeIo> {
     });
     let mut k = kernel();
     let mut n = 0;
-    while !k.medium.hold {
+    while k.medium.life != phases::Life::Parked {
         k.on_scan(frame(1924, BIAS), sh);
         n += 1;
         assert!(n < 10_000, "never parked at zero error");
     }
     for _ in 0..after {
         k.on_scan(frame(1924, BIAS), sh);
-        assert!(k.medium.hold, "woke at zero error");
+        assert!(k.medium.life == phases::Life::Parked, "woke at zero error");
     }
     k
 }
@@ -3600,7 +4572,7 @@ fn parked_for(sh: &Shared, after: u32) -> Kernel<FakeIo> {
 fn wakes(k: &mut Kernel<FakeIo>, sh: &Shared, raw: u16) -> bool {
     for _ in 0..2_000 {
         k.on_scan(frame(raw, BIAS), sh);
-        if !k.medium.hold {
+        if k.medium.life != phases::Life::Parked {
             return true;
         }
     }
@@ -3618,7 +4590,10 @@ fn a_settled_hold_stays_parked_under_noise_past_the_band() {
         rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let raw = (1942 + ((rng >> 24) as i32 % 3) - 1) as u16;
         k.on_scan(frame(raw, BIAS), &sh);
-        assert!(k.medium.hold, "woke at tick {n}, pot {raw}");
+        assert!(
+            k.medium.life == phases::Life::Parked,
+            "woke at tick {n}, pot {raw}"
+        );
     }
     assert_eq!(k.faults.mask(), 0);
 }
@@ -3653,14 +4628,20 @@ fn a_still_pot_past_the_band_parks_once_the_dwell_has_passed() {
     let mut k = landed(&sh, &mut || 1942);
     for n in 0..SETTLE_SCANS - SETTLE_SLACK {
         k.on_scan(frame(1942, BIAS), &sh);
-        assert!(!k.medium.hold, "parked before the dwell, tick {n}");
+        assert!(
+            k.medium.life != phases::Life::Parked,
+            "parked before the dwell, tick {n}"
+        );
     }
     for _ in 0..2 * SETTLE_SLACK {
         k.on_scan(frame(1942, BIAS), &sh);
     }
     for n in 0..20_000 {
         k.on_scan(frame(1942, BIAS), &sh);
-        assert!(k.medium.hold, "woke after the dwell, tick {n}");
+        assert!(
+            k.medium.life == phases::Life::Parked,
+            "woke after the dwell, tick {n}"
+        );
     }
     assert_eq!(k.faults.mask(), 0);
 }
@@ -3682,7 +4663,10 @@ fn a_hold_on_the_band_edge_settles_through_its_wakes() {
     for n in 0..20_000 {
         let raw = pot();
         k.on_scan(frame(raw, BIAS), &sh);
-        assert!(k.medium.hold, "woke after the dwell, tick {n}, pot {raw}");
+        assert!(
+            k.medium.life == phases::Life::Parked,
+            "woke after the dwell, tick {n}, pot {raw}"
+        );
     }
     assert_eq!(k.faults.mask(), 0);
 }
@@ -3705,7 +4689,7 @@ fn a_goal_write_unsettles_the_hold() {
     sh.table
         .with_mut(|t| t.control.lifecycle.goal_position = 1930);
     let mut n = 0;
-    while !(k.medium.hold && k.medium.traj.theta_star_q16() == 1930 << 16) {
+    while !(k.medium.life == phases::Life::Parked && k.medium.traj.theta_star_q16() == 1930 << 16) {
         k.on_scan(frame(1924, BIAS), &sh);
         n += 1;
         assert!(n < 10_000, "the move never landed in a park");
@@ -3760,7 +4744,7 @@ fn torque_on_at_rest_on_the_goal_drives_nothing() {
             // period's TRAJECTORY phase
             if n >= 2 * DECIM_MED as u32 {
                 assert!(
-                    k.medium.hold,
+                    k.medium.life == phases::Life::Parked,
                     "enable {enable}, goal {goal}: not parked at tick {n}"
                 );
             }
@@ -3817,7 +4801,7 @@ fn torque_on_at_rest_ignores_a_stray_edge_sample() {
             // the park lands on the edge period's TRAJECTORY phase
             if n >= DECIM_MED as u32 {
                 assert!(
-                    k.medium.hold,
+                    k.medium.life == phases::Life::Parked,
                     "enable {enable}, goal {goal}: not parked at tick {n}"
                 );
             }
@@ -3927,14 +4911,14 @@ fn hold_freezes_and_drains_the_velocity_loop() {
     let mut k = kernel();
     let mut plant = Plant::new(1990);
     run_plant(&mut k, &sh, &mut plant, 20_000);
-    assert!(k.medium.hold, "never parked");
+    assert!(k.medium.life == phases::Life::Parked, "never parked");
     let mut rng: u32 = 0xdead_beef;
     for _ in 0..20_000 {
         let mut f = plant.step(k.fast.duty_q15);
         rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         f.pos = (f.pos as i32 + ((rng >> 24) as i32 % 7) - 3).clamp(0, 4095) as u16;
         k.on_scan(f, &sh);
-        if k.medium.hold && k.phase == phase::VELOCITY + 1 {
+        if k.medium.life == phases::Life::Parked && k.phase == phase::VELOCITY + 1 {
             assert_eq!(k.medium.i_ref_cc, 0, "parked with a current command");
         }
     }
@@ -3943,7 +4927,7 @@ fn hold_freezes_and_drains_the_velocity_loop() {
     plant.theta_q16 -= 60i64 << 16;
     for _ in 0..2000 {
         run_plant(&mut k, &sh, &mut plant, 1);
-        if k.phase == phase::VELOCITY + 1 && !k.medium.hold {
+        if k.phase == phase::VELOCITY + 1 && k.medium.life != phases::Life::Parked {
             let (lv, motor) = sh.table.with(|t| (t.config.loop_velocity, t.calib.motor));
             let fresh = VelocityLoop::new().step(
                 k.medium.omega_ref_q16,
@@ -4778,6 +5762,207 @@ fn a_pending_take_holds_a_burst_start_through_its_tick() {
             .collect();
         assert_eq!(k.tel.held, want);
     }
+}
+
+// --- Mode changes under torque ---------------------------------------------
+
+/// Runs `plant` until the next tick runs the CONTROL phase, where a mode
+/// write lands.
+fn plant_to_control(k: &mut Kernel<FakeIo>, sh: &Shared, plant: &mut Plant) {
+    while k.phase != phase::CONTROL {
+        plant_tick(k, sh, plant);
+    }
+}
+
+/// The velocity loop entered from a mode that does not run it starts
+/// without charge, as at the enable edge and out of the park. A Velocity
+/// cruise charges the integrator with the plant's drag; Current mode at
+/// zero lets the shaft run down with the loop not stepping; back in
+/// Velocity at zero, the first velocity step is a fresh loop's on the same
+/// inputs. A loop that kept its charge pushes the old cruise's current
+/// into a shaft at rest.
+#[test]
+fn a_velocity_loop_entered_from_current_mode_carries_no_earlier_charge() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Velocity;
+        t.control.lifecycle.goal_velocity = 1000;
+        t.config.pos_soft.pos_max_soft_counts = 1_000_000;
+        t.config.fault_cfg.pos_error_counts = u16::MAX;
+        t.config.limits.stall_tau_trip_counts = u16::MAX;
+    });
+    let mut k = kernel();
+    let mut plant = Plant::new(100);
+    run_plant(&mut k, &sh, &mut plant, 4000);
+    assert!(plant.omega_cps > 800, "cruise {}", plant.omega_cps);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = 0;
+    });
+    run_plant(&mut k, &sh, &mut plant, 2000);
+    assert_eq!(plant.omega_cps, 0, "the shaft ran down");
+    plant_to_control(&mut k, &sh, &mut plant);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.mode = Mode::Velocity;
+        t.control.lifecycle.goal_velocity = 0;
+    });
+    while plant_tick(&mut k, &sh, &mut plant) != phase::VELOCITY {}
+    let (lv, motor) = sh.table.with(|t| (t.config.loop_velocity, t.calib.motor));
+    let fresh = VelocityLoop::new().step(
+        k.medium.omega_ref_q16,
+        k.medium.omega_hat,
+        k.medium.traj.alpha_star_q16(),
+        k.medium.traj.omega_star_q16(),
+        k.medium.i_band,
+        &lv,
+        &motor,
+    );
+    assert_eq!(
+        k.medium.i_ref_cc, fresh,
+        "the loop came back with the cruise's charge"
+    );
+}
+
+/// What the drive applied the tick before a switch from OpenLoop to
+/// Current mode, and the duty of each tick from the switch to the end of
+/// the next period. OpenLoop at 5000 on a still shaft, then Current at the
+/// current that drive held. `r_q12` is the kernel's resistance.
+fn open_loop_to_current(sh: &Shared, r_q12: u16, from_current: bool) -> (i16, [i16; 20]) {
+    seed(sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.calib.motor.r_q12 = r_q12;
+        if from_current {
+            // a blind command a few ticks wide: every tick's width is a
+            // pulse the bridge drops
+            t.control.lifecycle.mode = Mode::Current;
+            t.control.lifecycle.goal_current = 5;
+        } else {
+            t.control.lifecycle.mode = Mode::OpenLoop;
+            t.control.lifecycle.goal_duty = 5000;
+        }
+    });
+    let mut k = kernel();
+    let mut plant = held_plant();
+    run_plant(&mut k, sh, &mut plant, 400);
+    if from_current {
+        let w = k.fast.ticks;
+        assert!(w != 0 && w < TIMING.bridge_min_ticks, "width {w}");
+        plant_to_control(&mut k, sh, &mut plant);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.mode = Mode::OpenLoop;
+            t.control.lifecycle.goal_duty = 5000;
+        });
+        run_plant(&mut k, sh, &mut plant, 400);
+    }
+    assert_eq!(k.fast.duty_q15, 5000);
+    // the winding's current under that drive: 5000 of 3000 vcounts over 2.0
+    let held = k.fast.i_meas_last;
+    assert_eq!(held, 228);
+    plant_to_control(&mut k, sh, &mut plant);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = held;
+    });
+    let before = k.fast.duty_q15;
+    let mut duties = [0; 20];
+    for d in &mut duties {
+        plant_tick(&mut k, sh, &mut plant);
+        *d = k.fast.duty_q15;
+    }
+    (before, duties)
+}
+
+/// A switch from OpenLoop to a closed mode enters the current loop on the
+/// winding as the drive left it: the reference is the current that flows
+/// and the integral the volts the bridge applied, so the duty runs on
+/// through the switch. Here the new goal is that same current, so every
+/// tick from the switch on drives within a sixteenth of the OpenLoop duty.
+/// A loop entered on a zero reference and an empty integral reverses the
+/// drive at the switch on its proportional gain alone.
+#[test]
+fn a_switch_from_open_loop_to_current_mode_continues_the_drive() {
+    let sh = Shared::new();
+    let (before, duties) = open_loop_to_current(&sh, 8192, false);
+    for (n, d) in duties.into_iter().enumerate() {
+        assert!(
+            (d as i32 - before as i32).abs() <= before as i32 / 16,
+            "tick {n} from the switch: duty {d} after {before}"
+        );
+    }
+}
+
+/// The first closed-loop tick after an OpenLoop drive takes its window's
+/// reading: whether the bridge dropped the pulse ahead of that window is
+/// a fact of the widths the drive wrote, whatever drive wrote them. A
+/// Current-mode run whose blind command is a few ticks wide ends on such
+/// a pulse; OpenLoop at 5000 follows, then the switch back to Current.
+/// The kernel's resistance is half the winding's, so a tick that took no
+/// reading would command half the volts; taken, the duty runs on as in
+/// `a_switch_from_open_loop_to_current_mode_continues_the_drive`.
+#[test]
+fn the_first_closed_tick_after_open_loop_takes_its_reading() {
+    let sh = Shared::new();
+    let (before, duties) = open_loop_to_current(&sh, 4096, true);
+    assert!(
+        (duties[0] as i32 - before as i32).abs() <= before as i32 / 16,
+        "the switch's tick drove {} after {before}",
+        duties[0]
+    );
+}
+
+/// A switch between the two profile modes keeps the profile's speed: the
+/// reference moves on from where the shaft is, at the speed it was asked
+/// for, and the new mode's goal shapes it from there under the accel
+/// limit. A Velocity cruise at the velocity limit switched to a far
+/// Position goal, and that move switched back to Velocity at the same
+/// speed: the shaft never drops a tenth under its speed at the switch.
+/// A profile restarted at rest asks the loop to stop the shaft and brakes
+/// it at each switch.
+#[test]
+fn a_switch_between_velocity_and_position_keeps_the_profiles_speed() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Velocity;
+        t.control.lifecycle.goal_velocity = 1000;
+        t.config.loop_position.velocity_limit_cps = 1000;
+        t.config.pos_soft.pos_max_soft_counts = 1_000_000;
+        t.config.fault_cfg.pos_error_counts = u16::MAX;
+        t.config.limits.stall_tau_trip_counts = u16::MAX;
+    });
+    let mut k = kernel();
+    let mut plant = Plant::new(100);
+    run_plant(&mut k, &sh, &mut plant, 2000);
+    let writes: [fn(&mut ControlTable); 2] = [
+        |t| {
+            t.control.lifecycle.mode = Mode::Position;
+            t.control.lifecycle.goal_position = 3500;
+        },
+        |t| t.control.lifecycle.mode = Mode::Velocity,
+    ];
+    for (leg, write) in writes.into_iter().enumerate() {
+        plant_to_control(&mut k, &sh, &mut plant);
+        let cruise = plant.omega_cps;
+        assert!(
+            cruise > 800,
+            "leg {leg}: cruise {cruise} ahead of the switch"
+        );
+        sh.table.with_mut(write);
+        let mut low = i32::MAX;
+        for _ in 0..1000 {
+            plant_tick(&mut k, &sh, &mut plant);
+            low = low.min(plant.omega_cps);
+        }
+        assert!(
+            low >= cruise - cruise / 10,
+            "leg {leg}: the switch slowed the shaft from {cruise} to {low}"
+        );
+    }
+    assert_eq!(k.faults.mask(), 0);
 }
 
 // --- Host writes land at the CONTROL phase ---------------------------------

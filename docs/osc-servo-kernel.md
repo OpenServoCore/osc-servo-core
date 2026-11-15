@@ -44,22 +44,22 @@ TIM1 runs center-aligned PWM at `TICK_HZ` (20 kHz). Each period it triggers two 
 | --- | --- | --- |
 | **FAST** | every tick, `TICK_HZ` = 20 kHz | window measurement, overcurrent trip, back-EMF sums, current loop, motor write |
 | **MEDIUM** | `DECIM_MED` = 10 ticks (2 kHz) | outer loops, estimators, limits, detectors, publishes; one phase per tick |
-| **SLOW** | `DECIM_SLOW` = 32 medium periods (62.5 Hz) | stall permit lease, undervoltage, the two heats; then the winding estimate, its cutoff (overtemperature) and the shunt zero's aging; one stage per period |
+| **SLOW** | `DECIM_SLOW` = 32 medium periods (62.5 Hz) | stall permit lease, undervoltage, the two heats on the period's mean of the held current squared, which LIMITS sums one sample a medium period; then the winding estimate, its cutoff (overtemperature), the winding resistance at its temperature and the shunt zero's aging; one stage per period |
 
 Medium phases, in data-flow order (`phase` in `kernel/scheduler/table.rs`):
 
 | Phase | Name | Work |
 | --- | --- | --- |
 | 0 | CONTROL | CONTROL read, enable and mode edges, drive kind; the configuration on the first tick |
-| 1 | OBSERVER | back-EMF close, observer step, speed source switch |
+| 1 | OBSERVER | observer step, speed blend on the boxcar SPEED closed |
 | 2 | TRAJECTORY | trajectory and position loop; the hold updates the drive kind |
-| 3 | LIMITS | limits fold, OpenLoop base duty, stall fault |
+| 3 | LIMITS | limits fold, OpenLoop base duty, stall fault, the held current's square into the heats' sum |
 | 4 | VELOCITY | velocity loop or current clamp; current reference and band land |
 | 5 | RAIL | rail estimate and its fold, sensor screen, position error timer |
 | 6 | SLOW | the slow block's due stage when due; its finish one period later, with the shunt zero's aging step |
 | 7 | PUBLISH | the shunt zero's sample; estimates, mode, limits and sensors publish; tick-load close |
 | 8 | SPARE_A | configuration take after a commit |
-| 9 | SPARE_B | none: the fast path alone |
+| 9 | SPEED | back-EMF close: the boxcar the next period's OBSERVER reads |
 
 Module layout:
 
@@ -67,11 +67,30 @@ Module layout:
 | --- | --- |
 | `kernel/scheduler/mod.rs` | `Kernel`, `on_tick`, spare-phase arbitration, `take_config` |
 | `kernel/scheduler/table.rs` | rates, phase indices, health-close constants, `Medium::step` dispatch |
-| `kernel/phases/` | one file per phase; `fast.rs` is the FAST half |
+| `kernel/phases/` | one file per phase; `fast.rs` is the FAST half; `lifecycle.rs` holds the lifecycle state (Off, Run, Parked) and the cells each edge zeroes or reseeds |
 | `kernel/phases/loops/` | loops and detectors the phases run |
 | `kernel/config.rs` | `KernelConfig`, the kernel's copy of CONFIG and CALIB |
 
-Hand-off contracts: the medium half leaves the fast half a `Command` (drive kind, current reference and band, rail clamp); the FAST measurement reaches the same tick's medium phase as `Measured`. Only the CONTROL phase reads CONTROL, so a host write lands at the next period's CONTROL phase. The sample-to-command delay is fixed by the table ([control-theory.md, Why a Cascade](control-theory.md#why-a-cascade)).
+Hand-off contracts: the medium half leaves the fast half a `Command` (drive kind, current reference and band, rail clamp, the winding resistance); the FAST measurement reaches the same tick's medium phase as `Measured`. Only the CONTROL phase reads CONTROL, so a host write lands at the next period's CONTROL phase. The sample-to-command delay is fixed by the table ([control-theory.md, Why a Cascade](control-theory.md#why-a-cascade)).
+
+The back-EMF boxcar: FAST adds each tick's window to the open half, and SPEED closes the half on the period's last tick, after that tick's own window is in. A half is therefore the ten rows of one period, phases 0 to 9, every row in exactly one half, and the boxcar is the two periods that end at the close. The next period's OBSERVER feeds it to the speed blend two ticks later, and PUBLISH lands the same boxcar as `omega_bemf_cps`, so a published source and boxcar belong together. The rows of phases 0 and 1 belong to the half that is still open when OBSERVER runs: a command that lands at CONTROL first shows in the phase 1 row, and reaches the blend with the next period's boxcar. The close reads the winding resistance and the Ke reciprocal as they stand on its own tick, behind a take on SPARE_A and a SLOW finish of the same period. In Open nothing drives, the close voids the half on its zero duty and folds no product. Pin: `the_observer_reads_the_boxcar_speed_closed_two_ticks_ahead`.
+
+The boxcar's validity is decided at the close (`BemfObs::close`); the fast half only marks a row that read no window. A half is valid when every row in it read both windows over their floors and the drive kept one sign through it, and a boxcar needs three valid halves in a row: its own two and the one ahead of them.
+
+- **The start-up half.** The first rows of a drive read fast while the winding current rises, so the first valid half behind a void one closes no boxcar and is in none: the first boxcar starts at least one period of rows, and less than two, behind the drive's first valid row.
+- **A drive flip.** The close compares the sign of the duty that drove the half's last row with the sign at the last close that drove. A change means the half holds rows of both signs: it is void, the halves behind it start up again, and `BemfObs::flipped` names the flip for the one period behind that close, where the speed blend turns its standing part. A sign that changes and changes back between two closes is not seen.
+- **A zero duty** drives nothing and has no sign. A close on it is no flip, and the sign a later drive is compared with stays the last one that drove, so a drive that stops and resumes the same way flips nothing and one that resumes the other way flips once. The half is void: its last row had no window.
+
+All of it runs on SPEED; FAST sums as before. Pins: `a_boxcar_waits_out_the_startup_half`, `a_half_that_holds_a_drive_flip_is_void`, `a_zero_duty_has_no_sign_to_flip`.
+
+The velocity loop's speed (`estimator/omega_blend.rs`) is the pot observer's speed plus the boxcar's fast part, never the boxcar's level. The level is not trusted: the brush contact's drop wanders, and under a driven loop the boxcar reads over the pot. The blend keeps two states and steps them at OBSERVER, behind the observer's own step:
+
+- **The standing part.** On a period with a boxcar the blend takes the boxcar's difference from the observer's speed, limited so that nothing in the form wraps, and the standing part follows it with a corner of 2^7 such periods. It holds across the periods without a boxcar: under a closed loop a run of boxcars lasts a few periods, and a part cleared at every gap would never form.
+- **The lead.** What the difference shows beyond the standing part reaches the loop through a first-order filter of four periods, the lead, so a boxcar that comes or goes moves the loop's speed by at most a quarter of that fast part a period. With no boxcar the lead's input is zero and it runs out to exactly zero: under the window floors and at rest the loop reads the observer alone.
+- **A drive flip** negates the standing part. Every volts term of the boxcar lies along the drive, so its standing error turns with it.
+- **The clears.** Both states clear at the run edges and every parked period. Behind a clear the standing part is zero, so the loop sees the whole difference until the part has formed again.
+
+On any steady pattern of boxcars the loop's mean speed is therefore the observer's, whatever the boxcar's standing error. Only the velocity loop and `omega_hat_cps` read the blend. The stall verdict reads the observer's speed, and the other limits, the park and the Ke feed-forward read no speed estimate, as before. `omega_hat_src` reads 1 on a period whose boxcar fed the blend and 0 otherwise, beside that boxcar in `omega_bemf_cps`, which the blend leaves as it closed. Pins: `a_steady_cruise_reads_the_observer_in_the_mean`, `a_validity_change_never_steps_the_loops_speed`, `without_a_boxcar_the_loop_reads_the_observer`, `the_standing_part_turns_with_the_drive`, `the_extremes_never_wrap`, `the_loops_speed_is_the_observers_plus_the_boxcars_fast_part`, `the_park_clears_the_blend`, `the_standing_part_turns_at_the_observer_behind_a_flip`, `a_cruise_holds_the_asked_speed_with_a_back_emf_that_reads_over`.
 
 The shunt zero: every current reading subtracts the zero-current output of the sense chain, which moves with board temperature, over minutes. The tracker (`estimator/bias.rs`) keeps two zeros, driver awake and driver asleep, and takes at most one sample a control period, at PUBLISH, on that tick's trough sample. The sample is named by the bridge state the previous command left: asleep, a brake or a coast once the state has held `ZERO_SETTLE_TICKS`, or a Slow-decay drive whose brake half is at least the board's minimum; any other period feeds nothing. Each zero is a first-order filter with a time constant of 1024 periods (0.51 s). A zero that has taken no sample for `STALE_PERIODS` (205) SLOW periods, 3.3 s, is stale and moves by the other zero's steps, so a drift seen in one state carries into the other; a fresh one holds, and the pair learns the awake step. The age counts down at the SLOW finish. The FAST measurement reads the awake zero every tick. Pins: `the_zero_takes_one_sample_a_period_at_publish`, `an_unfed_zero_is_stale_after_stale_periods_of_slow`, `the_awake_step_is_learned_and_rides_the_torque_off_drift`.
 
@@ -110,7 +129,17 @@ The next trough scan lands mid-period and the next crest scan near the period's 
 
 The current loop in step 6 takes the reading step 3 measured, with two exceptions that it takes as no reading. A window under the shunt floor reports nothing. The first window read after a command the bridge drops reads far over the winding current, and on the proportional gain that one reading steps the drive across zero. A board names the narrowest commanded width that comes out as a pulse (`KernelTiming::bridge_min_ticks`); the loop skips the first read window after a command of 1 tick up to one under it, in either direction. Zero duty is not a dropped command, so a lift from rest, the park and its wake read as before, and a board constant of 0 turns the gate off. Only the loop skips the reading: the overcurrent trip, the held current, the tick block and the observers see every read window (`the_first_reading_after_a_dropped_pulse_never_reaches_the_current_loop`).
 
-On a tick with no reading the loop integrates nothing. It commands the reference's volts through the winding on top of the feed-forward, `r x i_ref + u_ff`, and leaves its integrator at `r x i_ref`, so a constant reference under the floor is a constant command, a reference whose volts clear the floor opens a window on its first command, and the first reading back starts from those volts (`the_command_never_integrates_under_the_shunt_floor`, `under_the_floor_the_command_is_the_reference_through_the_winding`, `the_band_under_the_floor_holds_at_most_the_floors_volts_over_r`). `r` is CALIB `r_q12`, or the loop's own `i_kp_q88` while that is 0; the configuration take selects it ([sec 6.2](#62-the-take)), so the tick tests nothing (`an_unidentified_winding_is_commanded_through_the_loops_own_gain`). Under the floor the held current is that reference: the observer, the limits and the tick block's `i_tick_counts` read it there, with `tick_flags` still naming no reading. The overcurrent trip and the back-EMF sums take a reading or nothing (`the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum`). OpenLoop holds its last reading through the band as before. The rule and its limits are in [control-theory](control-theory.md#the-blind-band-under-the-floor).
+On a tick with no reading the loop integrates nothing. It commands the reference's volts through the winding on top of the feed-forward, `r x i_ref + u_ff`, and leaves its integrator at `r x i_ref`, so a constant reference under the floor is a constant command, a reference whose volts clear the floor opens a window on its first command, and the first reading back starts from those volts (`the_command_never_integrates_under_the_shunt_floor`, `under_the_floor_the_command_is_the_reference_through_the_winding`, `the_band_under_the_floor_holds_at_most_the_floors_volts_over_r`). `r` is the winding resistance at the estimate's temperature (below), or the loop's own `i_kp_q88`, unscaled, while CALIB `r_q12` is 0; the configuration take makes that choice ([sec 6.2](#62-the-take)) and the tick loads one value from the `Command`, so it tests nothing (`an_unidentified_winding_is_commanded_through_the_loops_own_gain`, `under_the_floor_a_warm_winding_is_commanded_through_r_hat`). Under the floor the held current is that reference: the observer, the limits and the tick block's `i_tick_counts` read it there, with `tick_flags` still naming no reading. The overcurrent trip and the back-EMF sums take a reading or nothing (`the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum`). OpenLoop holds its last reading through the band as before. The rule and its limits are in [control-theory](control-theory.md#the-blind-band-under-the-floor).
+
+The winding resistance: the control path reads one resistance, CALIB `r_q12` raised by copper's slope on the winding estimate's rise over the NTC, `r_hat = r_q12 x (1 + warm)`, saturating in its u16 ([control-theory](control-theory.md#the-winding-estimate)). `Medium::r_hat` computes it off the tick's straight line, on the SLOW finish right after the estimate, at the boot seed and at the configuration take, so it is never stale against the estimate or a new `r_q12`, and publishes it there as `r_hat_q12`. It is the heat model's number, not a measurement: `r_q12` itself with nothing held, with no NTC curve and on a failed NTC, and 0 for an unidentified winding.
+
+| Consumer | Reads | Where |
+| --- | --- | --- |
+| back-EMF boxcar's `R x i` | `r_hat` | SPEED, at the half's close |
+| current loop on a tick with no reading | `r_hat`, through the `Command` | FAST |
+| OpenLoop's stall-safe base duty | the stored `r_q12` | LIMITS |
+
+The base duty stays on the stored value on purpose: it is a ceiling, which must err low, and a cold resistance does. The stored `r_q12` is the resistance as the host measured it, at the board temperature of that measurement, which no field keeps. `r0_q12` (CALIB) is the same measurement converted by the host to 25.00 C along copper's slope: the pair a temperature-referenced resistance would start from, a host record the kernel does not read. Pins: `r_hat_rises_with_a_held_current_to_the_warm_factors_value_and_falls_as_it_cools`, `r_hat_is_the_stored_resistance_with_no_heat_unset_or_on_a_failed_ntc`, `r_hat_follows_a_new_r_q12_at_the_take_and_saturates`, `the_boxcar_reads_a_warm_winding_at_the_speed_it_read_cold`, `the_stall_safe_open_loop_duty_stays_on_the_stored_resistance`.
 
 ### 2.4 Event slots
 
@@ -148,7 +177,7 @@ One build of the same firmware, `--features experiment`, for captures where the 
 | --- | --- |
 | FAST every tick: the window measurement, the tick block publish, the overcurrent trip, the motor write | the current, velocity and position loops, the trajectory generator |
 | OpenLoop only: `goal_duty` clamped to `duty_max_q15`, `openloop_decay`, `openloop_zero_brake` and `drive_polarity` honoured; the `mode` byte is accepted and ignored, `mode_active` publishes OpenLoop | the duty limiter and the limits fold: peak cap, rail fold, endstop, press fold, stall verdict |
-| MEDIUM: CONTROL (the read, the enable edge, the drive kind), the bus dead-man on the RAIL phase, the shunt zero's aging step every `DECIM_SLOW` periods on the SLOW phase, PUBLISH (the shunt zero's sample, `current_bias_counts`, `mode_active`, `fault_code`, `fault_flags`), the configuration take on SPARE_A; the window floors at the first tick | the estimators (fusion observer, back-EMF boxcar, omega switch, rail estimate, winding thermal), the detectors (sensor screen, position error, stall, undervoltage, overtemperature, data-state entry check, Ke belt), the position table inside the kernel, the stall permit lease |
+| MEDIUM: CONTROL (the read, the enable edge, the drive kind), the bus dead-man on the RAIL phase, the shunt zero's aging step every `DECIM_SLOW` periods on the SLOW phase, PUBLISH (the shunt zero's sample, `current_bias_counts`, `mode_active`, `fault_code`, `fault_flags`), the configuration take on SPARE_A; the window floors at the first tick | the estimators (fusion observer, back-EMF boxcar, speed blend, rail estimate, winding thermal), the detectors (sensor screen, position error, stall, undervoltage, overtemperature, data-state entry check, Ke belt), the position table inside the kernel, the stall permit lease |
 
 The fault latch has two raise points. The **raw current trip** is the production overcurrent detector: `|i_meas|` over `oc_trip_counts` for `oc_trip_ticks` consecutive valid windows latches `over_current` and the drive coasts. The **bus dead-man** is `bus_deadman_ticks` (CONTROL, protocol sec 5.8): nonzero with torque on, a countdown in kernel ticks that every instruction the bus dispatches to this servo reloads (`Shared::bus_touch`, a generation counter the kernel compares once per medium period) and a streaming TEL burst holds; at zero the kernel latches `deadman` (bit 7, code 9) and the drive coasts until the torque enable ack. Torque off clears the countdown and a fresh enable starts it from the field. The loaded countdown publishes as the permit bit of `limit_flags`, the grant the burst arm reads for a seat outside the soft limits, so a seated burst arms under the dead-man as it does under the production lease. The other stripped fields publish zero; the floors publish as today, so the host tools still refuse to drive without them.
 
@@ -213,6 +242,7 @@ No reference is formed into a region another context writes. Cross-context acces
 | `KERNEL`, `KERNEL_MEAN`, `TICK_PUBLISH` | plain tick body by regime (Open, Closed) and phase, maximum and mean |
 | `REFRESH`, `SLOW_DUE`, `SLOW_FINISH`, `HEALTH_CLOSE`, `CATCH_UP` | events on top of a tick |
 | `TEL_ROW`, `TEL_BANK`, `TEL_HEAD`, `TEL_POLL`, `TEL_FEED`, `TEL_ARM`, `TEL_PATCH`, `TEL_LANE_MEAN` | TEL row and lane steps |
+| `LIMIT_SPLIT`, `SPEED_STAGE`, `SPEED_BLEND`, `HEAT_MEAN`, `LIFECYCLE` | estimated additions over measured rows, by phase, until the probe refills the phase; `SPEED_STAGE` is what came with phase SPEED's stage: the close on SPEED, and on SPARE_A the dispatch through the phase table that grew to hold it; `SPEED_BLEND` is the speed blend over the source switch the rows were measured with: the blend's step on OBSERVER, its clears on CONTROL and on the parked VELOCITY; `HEAT_MEAN` is the heats' sum of the held current squared on LIMITS; `LIFECYCLE` is the lifecycle state over the run, run-edge and hold flags: the edges on CONTROL, the park's state on TRAJECTORY, the mode arms on VELOCITY |
 | `LAYOUT` | layout allowance on every kernel row ([sec 4.2](#42-the-layout-allowance)) |
 | `ENTRY_EXIT`, `ENTRY` | interrupt entry and exit |
 | `TROUGH_DONE`, `FRAME_DONE`, `NEXT_TROUGH`, `NEXT_CREST` | scan deadlines ([sec 2.3](#23-tick-sequence)) |
@@ -326,7 +356,7 @@ On SPARE_A, `config_due` compares the count with the one last taken:
 
 | Count | Action |
 | --- | --- |
-| even, not yet taken | `Kernel::take_config`: one word copy of the span (offsets const-asserted against the table), then the derived values |
+| even, not yet taken | `Kernel::take_config`: one word copy of the span (offsets const-asserted against the table), then the derived values, the winding resistance on the new `r_q12` among them |
 | odd | keep the current set; check again at the next SPARE_A |
 | equal to the last taken | nothing |
 

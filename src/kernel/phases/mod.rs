@@ -18,6 +18,8 @@ mod deadman;
 mod experiment;
 pub(in crate::kernel) mod fast;
 #[cfg(not(feature = "experiment"))]
+mod lifecycle;
+#[cfg(not(feature = "experiment"))]
 mod limits;
 pub mod loops;
 #[cfg(not(feature = "experiment"))]
@@ -29,6 +31,8 @@ mod rail;
 #[cfg(not(feature = "experiment"))]
 mod slow;
 #[cfg(not(feature = "experiment"))]
+mod speed;
+#[cfg(not(feature = "experiment"))]
 mod trajectory;
 #[cfg(not(feature = "experiment"))]
 mod velocity;
@@ -37,7 +41,11 @@ mod velocity;
 pub(in crate::kernel) use control::Control;
 #[cfg(feature = "experiment")]
 pub(in crate::kernel) use experiment::Medium;
+#[cfg(not(feature = "experiment"))]
+pub(in crate::kernel) use lifecycle::Life;
 
+#[cfg(not(feature = "experiment"))]
+use self::fast::Command;
 #[cfg(not(feature = "experiment"))]
 use self::loops::faults::{Detectors, FaultLatch};
 #[cfg(not(feature = "experiment"))]
@@ -53,7 +61,7 @@ use super::{DECIM_SLOW, KernelTiming};
 #[cfg(not(feature = "experiment"))]
 use crate::Shared;
 #[cfg(not(feature = "experiment"))]
-use crate::estimator::{FusionObs, OmegaSwitch, VbusEst, WindingTherm};
+use crate::estimator::{FusionObs, OmegaBlend, VbusEst, WindingTherm};
 #[cfg(not(feature = "experiment"))]
 use crate::pos_lut;
 #[cfg(not(feature = "experiment"))]
@@ -105,23 +113,28 @@ pub(in crate::kernel) struct Medium {
     pub(in crate::kernel) slow_periods: u8,
     /// CONTROL as the CONTROL phase read it.
     ctl: Control,
-    /// Torque on and no fault at the CONTROL phase: the loops run.
-    run: bool,
+    pub(in crate::kernel) life: Life,
     pub(in crate::kernel) traj: TrajGen,
     pub(in crate::kernel) fusion: FusionObs,
-    /// The observer phase's picks, for the later phases.
+    /// The velocity loop's speed, from the observer phase: the observer's
+    /// plus the blend's lead.
     pub(in crate::kernel) omega_hat: i32,
-    omega_bemf: Option<i32>,
+    /// The boxcar the SPEED phase closed, for the next period's OBSERVER
+    /// and PUBLISH.
+    pub(in crate::kernel) omega_bemf: Option<i32>,
     /// Linearized counts per raw count at the observer's sample.
     band_gain_q4: u16,
     vel: VelocityLoop,
-    limits: LimitState,
+    pub(in crate::kernel) limits: LimitState,
     pub(in crate::kernel) i_band: IBand,
     limit_flags: u8,
     pub(in crate::kernel) vbus: VbusEst,
     pub(in crate::kernel) thermal: WindingTherm,
-    /// Velocity-loop feedback pick: back-EMF boxcar or the observer's omega.
-    pub(in crate::kernel) omega_sw: OmegaSwitch,
+    /// The winding resistance at the estimate's temperature, as published
+    /// (`Medium::r_hat`): the back-EMF boxcar's R.
+    r_hat_q12: u16,
+    /// The boxcar's part in the velocity loop's speed.
+    pub(in crate::kernel) omega_blend: OmegaBlend,
     /// The duty OpenLoop applies while its ceiling sits under the window
     /// floor.
     ol_base_q15: u16,
@@ -133,14 +146,11 @@ pub(in crate::kernel) struct Medium {
     #[cfg(feature = "deadman")]
     deadman: deadman::Deadman,
     te_prev: bool,
-    run_prev: bool,
     mode_prev: Mode,
     /// The current command the fast half's loop tracks.
     pub(in crate::kernel) i_ref_cc: i32,
     /// Position loop output, held for the velocity step.
     pub(in crate::kernel) omega_ref_q16: i32,
-    /// Anti-hunt hold from the position loop; the drive parks on it.
-    pub(in crate::kernel) hold: bool,
     /// Consecutive medium ticks the position loop has reported `near`, up
     /// to `position::HOLD_SETTLE_TICKS`, where the hold is settled.
     pub(in crate::kernel) near_ticks: u8,
@@ -156,7 +166,7 @@ impl Medium {
             // estimate exists before any consumer sees it
             slow_periods: DECIM_SLOW - 1,
             ctl: Control::default(),
-            run: false,
+            life: Life::Off,
             traj: TrajGen::new(),
             fusion: FusionObs::new(),
             omega_hat: 0,
@@ -168,7 +178,8 @@ impl Medium {
             limit_flags: 0,
             vbus: VbusEst::new(timing.vbus_scale_q15),
             thermal: WindingTherm::new(),
-            omega_sw: OmegaSwitch::new(),
+            r_hat_q12: 0,
+            omega_blend: OmegaBlend::new(),
             ol_base_q15: 0,
             permit_ticks: 0,
             permit_gen: 0,
@@ -176,11 +187,9 @@ impl Medium {
             #[cfg(feature = "deadman")]
             deadman: deadman::Deadman::new(),
             te_prev: false,
-            run_prev: false,
             mode_prev: Mode::OpenLoop,
             i_ref_cc: 0,
             omega_ref_q16: 0,
-            hold: false,
             near_ticks: 0,
         }
     }
@@ -195,8 +204,9 @@ impl Medium {
         cfg: &KernelConfig,
         shared: &Shared,
         faults: &mut FaultLatch,
+        cmd: &mut Command,
     ) {
         self.fusion.seed(pos_q4);
-        self.estimate(ntc_raw, cfg, shared, faults);
+        self.estimate(ntc_raw, cfg, shared, faults, cmd);
     }
 }
