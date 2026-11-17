@@ -127,6 +127,8 @@ pub(in crate::kernel) struct Medium {
     vel: VelocityLoop,
     pub(in crate::kernel) limits: LimitState,
     pub(in crate::kernel) i_band: IBand,
+    /// The composed magnitude `i_band` was built from (`limits::Fold::lim`).
+    i_lim: u16,
     limit_flags: u8,
     pub(in crate::kernel) vbus: VbusEst,
     pub(in crate::kernel) thermal: WindingTherm,
@@ -145,6 +147,15 @@ pub(in crate::kernel) struct Medium {
     det: Detectors,
     #[cfg(feature = "deadman")]
     deadman: deadman::Deadman,
+    /// The loop-margin stimulus runs on the next TRAJECTORY (RAIL's
+    /// `deadman`): both fields nonzero, a burst streams under a loaded
+    /// dead-man and no limit flag but PERMIT is set.
+    #[cfg(feature = "deadman")]
+    inj_on: bool,
+    /// The stimulus's phase, medium periods into its cycle of
+    /// `2 x inject_half_periods`.
+    #[cfg(feature = "deadman")]
+    inj_p: u16,
     te_prev: bool,
     mode_prev: Mode,
     /// The current command the fast half's loop tracks.
@@ -175,6 +186,7 @@ impl Medium {
             vel: VelocityLoop::new(),
             limits: LimitState::new(),
             i_band: IBand { lo: 0, hi: 0 },
+            i_lim: 0,
             limit_flags: 0,
             vbus: VbusEst::new(timing.vbus_scale_q15),
             thermal: WindingTherm::new(),
@@ -186,6 +198,10 @@ impl Medium {
             det: Detectors::new(),
             #[cfg(feature = "deadman")]
             deadman: deadman::Deadman::new(),
+            #[cfg(feature = "deadman")]
+            inj_on: false,
+            #[cfg(feature = "deadman")]
+            inj_p: 0,
             te_prev: false,
             mode_prev: Mode::OpenLoop,
             i_ref_cc: 0,

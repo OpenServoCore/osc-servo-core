@@ -9,8 +9,8 @@
 //! Covered: the fields a fit or a cal produces, in table order, named once
 //! in [`COVERED_NAMES`] and exported through the descriptor so hosts keep
 //! no second list. Not covered: identity and comms, the user-owned safety
-//! limits (current, thermal, undervolt, `duty_max_q15`), the raw sensor
-//! screen, cold R, and the RO board facts install re-seeds.
+//! limits (current, thermal, undervolt, `duty_max_q15`), the move speed,
+//! the raw sensor screen, and the RO board facts install re-seeds.
 //!
 //! The LUT hashes as its 256 points LE, zeros while no table is live: a LUT
 //! that falls back to identity changes the stamp by itself.
@@ -29,7 +29,7 @@ pub const TAG: &str = "osc-plant-1";
 pub const UNSTAMPED: u16 = 0;
 
 /// The covered fields, in table order.
-pub const COVERED_NAMES: [&str; 40] = [
+pub const COVERED_NAMES: [&str; 42] = [
     "pos_min_phys_counts",
     "pos_max_phys_counts",
     "pos_min_soft_counts",
@@ -43,7 +43,7 @@ pub const COVERED_NAMES: [&str; 40] = [
     "j_ff_q88",
     "p_kp_q88",
     "pos_deadband_counts",
-    "velocity_limit_cps",
+    "speed_ceiling_cps",
     "accel_limit_q88",
     "drive_polarity",
     "stall_omega_max_cps",
@@ -57,6 +57,8 @@ pub const COVERED_NAMES: [&str; 40] = [
     "fric_fc_counts",
     "fric_fv_q016",
     "ke_vpc_q",
+    "r_brush_q12",
+    "brush_cps",
     "th_rise_q016",
     "th_rise2_q016",
     "ntc_raw_ref",
@@ -173,7 +175,7 @@ const TABLE_WORDS: usize = core::mem::size_of::<ControlTable>() / 32;
 
 /// [`COVERED`] as one bit per table byte: `covers` runs on every commit
 /// under the reply deadline, and a scan of the spans costs ~25 us on the
-/// chip (40 spans, two taken branches each, from flash).
+/// chip (42 spans, two taken branches each, from flash).
 const COVERED_BITS: [u32; TABLE_WORDS] = {
     let mut bits = [0u32; TABLE_WORDS];
     let mut i = 0;
@@ -240,7 +242,7 @@ mod tests {
             assert!(w[0].addr + w[0].width <= w[1].addr, "table order");
         }
         let hashed: u16 = COVERED.iter().map(|s| s.width).sum();
-        assert_eq!(hashed, 86);
+        assert_eq!(hashed, 90);
         let last = COVERED[COVERED.len() - 1];
         assert!(last.addr + last.width <= CALIB_BASE_ADDR + CALIB_REGION_SIZE);
         assert!(!covers(PLANT_STAMP, 2), "the stamp does not cover itself");

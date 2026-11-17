@@ -56,12 +56,12 @@ pub const IMAGE_MAGIC: u8 = b'C';
 /// Bump on any CONFIG/PROFILE layout or unit change; a mismatched image boots
 /// `ImageState::Stale` (board defaults stand, closed loop gated) rather
 /// than migrating.
-pub const IMAGE_VERSION: u8 = 10;
+pub const IMAGE_VERSION: u8 = 11;
 
 pub const CALIB_IMAGE_MAGIC: u8 = b'K';
 /// Bump on any CALIB layout or table grid change; independent of
 /// [`IMAGE_VERSION`].
-pub const CALIB_IMAGE_VERSION: u8 = 4;
+pub const CALIB_IMAGE_VERSION: u8 = 6;
 
 /// Store failure (erase/program/verify); dispatch answers `hardware` (sec 5.3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1026,6 +1026,73 @@ mod tests {
             ImageState::Stale
         );
         assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 0, "seeds stand");
+    }
+
+    /// CALIB images SAVEd while `r_q12` was the resistance as measured
+    /// (CALIB 4, `r0_q12` beside it) boot stale: their `r_q12` is at
+    /// another temperature and the blocks behind it sit at other addresses.
+    #[test]
+    fn calib_images_of_the_as_measured_resistance_are_stale() {
+        let mut old = calib_image_of(7);
+        reseal_version(&mut old, 4);
+        let sh = seeded_servo();
+        assert_eq!(
+            boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
+            ImageState::Stale
+        );
+        assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 0, "seeds stand");
+        assert_eq!(pos_lut_state(&sh), state::IDENTITY);
+    }
+
+    /// CALIB images SAVEd before the brush term (CALIB 5) boot stale: the
+    /// blocks behind the motor block sit 4 B earlier there.
+    #[test]
+    fn calib_images_before_the_brush_term_are_stale() {
+        use crate::regions::calib::addr::motor::{BRUSH_CPS, R_BRUSH_Q12};
+        let mut old = calib_image_of(7);
+        for (at, v) in [(R_BRUSH_Q12, 1093u16), (BRUSH_CPS, 2540)] {
+            old[HEADER_LEN + (at - CALIB_BASE_ADDR) as usize..][..2]
+                .copy_from_slice(&v.to_le_bytes());
+        }
+        reseal_version(&mut old, 5);
+        let sh = seeded_servo();
+        assert_eq!(
+            boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
+            ImageState::Stale
+        );
+        let m = sh.table.with(|t| t.calib.motor);
+        assert_eq!(
+            (m.r_q12, m.r_brush_q12, m.brush_cps),
+            (0, 0, 0),
+            "seeds stand"
+        );
+        assert_eq!(pos_lut_state(&sh), state::IDENTITY);
+    }
+
+    /// CONFIG images SAVEd with one speed (CONFIG 10: `velocity_limit_cps`
+    /// at 0x044, both the cruise and the position loop's clamp, no ceiling)
+    /// boot stale: their speed would load as the ceiling and every block
+    /// behind it sits 4 B off.
+    #[test]
+    fn config_images_of_the_single_speed_are_stale() {
+        let (mut config, profile) = body();
+        let at = addr::loop_position::SPEED_CEILING_CPS as usize;
+        config[at..at + 2].copy_from_slice(&4000u16.to_le_bytes());
+        let mut old = [0u8; IMAGE_LEN];
+        assemble(&mut old, 7, &config, &profile);
+        reseal_version(&mut old, 10);
+        let table = seeded_table();
+        assert_eq!(
+            boot_overlay(&table, &old, &[0xFF; IMAGE_LEN]).state,
+            ImageState::Stale
+        );
+        let lp = table.with(|t| t.config.loop_position);
+        assert_eq!(
+            (lp.speed_ceiling_cps, lp.velocity_limit_cps),
+            (0, 0),
+            "seeds stand"
+        );
+        assert_eq!(table.with(|t| t.config.common.id), 1);
     }
 
     /// The layout before the tables joined the image: the region alone as

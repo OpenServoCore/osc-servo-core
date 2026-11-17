@@ -1,6 +1,9 @@
 #![no_std]
 #![feature(sync_unsafe_cell)]
 #![feature(fn_align)]
+// Ord::clamp asserts min <= max, a panic path wherever the bounds are not
+// provably ordered; firmware clamps are max().min() (check-no-panic.sh).
+#![allow(clippy::manual_clamp)]
 
 pub mod adc;
 pub mod budget;
@@ -56,16 +59,16 @@ pub use persist::{ConfigStore, StoreError};
 pub use regions::config::{BaudRate, ConfigDefaults, CurrentDefaults};
 pub use regions::{
     CalibKinematics, CalibMotor, CalibMotorExt, CalibPot, CalibRegs, CalibSense, CalibSenseExt,
-    CalibStamp, CalibThermal, CalibWinding, ConfigCommon, ConfigFaultCfg, ConfigFusion,
-    ConfigLimits, ConfigLoopCurrent, ConfigLoopPosition, ConfigLoopVelocity, ConfigPosPhys,
-    ConfigPosSoft, ConfigRegs, ConfigThermal, ControlLifecycle, ControlRegs, ControlTable,
-    ControlTableCell, Mode, StallResponse, TelemetryCommon, TelemetryEstimates, TelemetryMode,
-    TelemetryRefs, TelemetryRegs, TelemetryTick,
+    CalibStamp, CalibThermal, ConfigCommon, ConfigFaultCfg, ConfigFusion, ConfigLimits,
+    ConfigLoopCurrent, ConfigLoopPosition, ConfigLoopVelocity, ConfigPosPhys, ConfigPosSoft,
+    ConfigRegs, ConfigThermal, ControlLifecycle, ControlRegs, ControlTable, ControlTableCell, Mode,
+    StallResponse, TelemetryCommon, TelemetryEstimates, TelemetryMode, TelemetryRefs,
+    TelemetryRegs, TelemetryTick,
 };
 pub use sensor_frame::{Frame, SensorFrame};
 pub use services::bus::{Dispatcher, Session};
 pub use shared::Shared;
 pub use traits::{
-    Capabilities, ControlIo, DecayMode, Dispatch, Dispatched, Motor, MotorCmd, Reboot, Reply,
-    Request, RequestCtx, SendError, Sensors, Status, TelStream,
+    Capabilities, ControlIo, Dispatch, Dispatched, Motor, MotorCmd, Reboot, Reply, Request,
+    RequestCtx, SendError, Sensors, Status, TelStream,
 };

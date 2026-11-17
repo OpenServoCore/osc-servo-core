@@ -7,8 +7,8 @@
 
 use super::KernelTiming;
 use super::phases::loops::limits;
-use crate::estimator::{NtcCfg, ThermCfg, window};
-use crate::regions::calib::{CalibMotor, CalibThermal, CalibWinding, addr as calib_addr};
+use crate::estimator::{NtcCfg, ThermCfg, bemf, window};
+use crate::regions::calib::{CalibMotor, CalibThermal, addr as calib_addr};
 use crate::regions::config::{
     ConfigFaultCfg, ConfigFusion, ConfigLimits, ConfigLoopCurrent, ConfigLoopPosition,
     ConfigLoopVelocity, ConfigPosSoft, ConfigThermal, addr as config_addr,
@@ -21,6 +21,30 @@ pub const SPAN_START: u16 = config_addr::pos_soft::POS_MIN_SOFT_COUNTS;
 pub const SPAN_END: u16 = calib_addr::thermal::TH_RISE_Q016 + CalibThermal::CT_SIZE;
 const SPAN_WORDS: usize = (SPAN_END - SPAN_START) as usize / 4;
 
+/// The physics belt's mode bits (`KernelConfig::belt`): bit `mode as u8`.
+pub mod belt {
+    use crate::regions::control::Mode;
+
+    const fn bit(mode: Mode) -> u8 {
+        1 << mode as u8
+    }
+
+    /// A zero Ke: the boxcar yields nothing, the current loop decouples
+    /// nothing.
+    pub const KE_UNSET: u8 = bit(Mode::Velocity) | bit(Mode::Position);
+    /// An unset current cap or speed ceiling: every closed mode clamps
+    /// against both.
+    pub const LIMITS_UNSET: u8 = bit(Mode::Current) | KE_UNSET;
+
+    /// Whether `belt` refuses `mode`: one shift, no mode match. The
+    /// experiment image runs OpenLoop alone and refuses nothing.
+    #[cfg(not(feature = "experiment"))]
+    #[inline(always)]
+    pub fn refuses(belt: u8, mode: Mode) -> bool {
+        (belt >> mode as u8) & 1 != 0
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct KernelConfig {
@@ -32,25 +56,27 @@ pub struct KernelConfig {
     pub thermal: ConfigThermal,
     pub fusion: ConfigFusion,
     pub fault_cfg: ConfigFaultCfg,
-    pub _rsvd_config_tail: [u8; 8],
+    pub _rsvd_config_tail: [u8; 4],
     pub motor: CalibMotor,
-    pub winding: CalibWinding,
     pub calib_thermal: CalibThermal,
-    /// `recip_ke_q == 0 || ke_vpc_q == 0`: the physics belt's verdict.
-    pub ke_unset: bool,
+    /// The physics belt: bit `mode as u8` set refuses that mode
+    /// (`belt::refuses`). A zero Ke refuses Velocity and Position, an unset
+    /// current cap or speed ceiling every closed mode.
+    pub belt: u8,
+    /// `limit_flags`' `UNSET` bit while a limit is unset, else 0.
+    pub unset_flag: u8,
     /// The leak shifts for `thermal_tau_s` and `thermal_tau2_s`
-    /// (`limits::tau_shift`): the bytes the bool's padding left.
+    /// (`limits::tau_shift`).
     tau_shift: u8,
     tau2_shift: u8,
     pub i_window_min_ticks: u16,
-    /// The terminal floor per decay (`window::v_floors`), indexed by
-    /// `DecayMode as usize`.
-    pub v_floor_ticks: [u16; 2],
+    /// CALIB `v_window_min_ticks`, the terminal floor.
+    pub v_floor_ticks: u16,
     /// Smallest duty with a valid shunt window: where the OpenLoop ceiling
     /// restarts, published as `window_floor_q15`.
     pub ol_floor_q15: u16,
-    /// `v_floor_ticks` as duties, published at the OpenLoop decay.
-    pub v_floor_q15: [u16; 2],
+    /// `v_floor_ticks` as a duty, published as `window_v_floor_q15`.
+    pub v_floor_q15: u16,
     /// The take's choice of the resistance the current loop commands
     /// through on a tick with no reading, Q.12 vcounts per ccount:
     /// `motor.r_q12` as stored, or the loop's own `i_kp_q88` where the
@@ -60,6 +86,11 @@ pub struct KernelConfig {
     /// (`Medium::r_hat`).
     pub r_loop_q12: u32,
     pub therm: ThermCfg,
+    /// The brush term's size at full weight, `r_q12` units
+    /// (`bemf::brush_rc_q12`).
+    pub brush_rc_q12: i32,
+    /// |speed| c/s at and under which the brush term's weight is 0.
+    pub brush_lo_cps: i32,
 }
 
 // The copy is a word copy of the table's bytes: every block sits at its
@@ -89,7 +120,6 @@ const _: () = {
             == offset_of!(ControlTable, config._rsvd_tail)
     );
     assert!(offset_of!(KernelConfig, motor) + s == offset_of!(ControlTable, calib.motor));
-    assert!(offset_of!(KernelConfig, winding) + s == offset_of!(ControlTable, calib.winding));
     assert!(offset_of!(KernelConfig, calib_thermal) + s == offset_of!(ControlTable, calib.thermal));
     assert!(offset_of!(KernelConfig, calib_thermal) + size_of::<CalibThermal>() == 4 * SPAN_WORDS);
 };
@@ -105,19 +135,21 @@ impl KernelConfig {
             thermal: ConfigThermal::new(),
             fusion: ConfigFusion::new(),
             fault_cfg: ConfigFaultCfg::new(),
-            _rsvd_config_tail: [0; 8],
+            _rsvd_config_tail: [0; 4],
             motor: CalibMotor::new(),
-            winding: CalibWinding::new(),
             calib_thermal: CalibThermal::new(),
-            ke_unset: true,
+            belt: belt::KE_UNSET | belt::LIMITS_UNSET,
+            unset_flag: limits::flag::UNSET,
             tau_shift: 0,
             tau2_shift: 0,
             i_window_min_ticks: 0,
-            v_floor_ticks: [0; 2],
+            v_floor_ticks: 0,
             ol_floor_q15: 0,
-            v_floor_q15: [0; 2],
+            v_floor_q15: 0,
             r_loop_q12: 0,
             therm: ThermCfg::default(),
+            brush_rc_q12: 0,
+            brush_lo_cps: 0,
         }
     }
 
@@ -134,16 +166,16 @@ impl KernelConfig {
             )
         };
         self.i_window_min_ticks = i_window_min_ticks;
-        let [v0, v1] = window::v_floors(v_window_min_ticks, timing.v_trough_min_ticks);
-        self.v_floor_ticks = [v0, v1];
-        let [i, v0, v1] = [i_window_min_ticks, v0, v1]
+        self.v_floor_ticks = v_window_min_ticks;
+        let [i, v] = [i_window_min_ticks, v_window_min_ticks]
             .map(|ticks| window::floor_duty(ticks, timing.pwm_arr, timing.recip_arr_q24));
         self.ol_floor_q15 = i;
-        self.v_floor_q15 = [v0, v1];
+        self.v_floor_q15 = v;
     }
 
-    /// The span as the table holds it, then the belt and the winding
-    /// estimate's config. The caller takes it only between commits.
+    /// The span as the table holds it, then the belt, the two speeds, the
+    /// cap, the brush term and the winding estimate's config. The caller
+    /// takes it only between commits.
     pub(super) fn take(&mut self, shared: &Shared) {
         let src = shared
             .table
@@ -158,12 +190,32 @@ impl KernelConfig {
             // volatile, as every kernel read of a transport-owned region.
             unsafe { dst.add(i).write(src.add(i).read_volatile()) };
         }
-        self.ke_unset = self.motor.recip_ke_q == 0 || self.motor.ke_vpc_q == 0;
+        let lp = &mut self.loop_position;
+        let lim = &mut self.limits;
+        let ke_unset = self.motor.recip_ke_q == 0 || self.motor.ke_vpc_q == 0;
+        let limits_unset = lim.current_limit_counts == 0 || lp.speed_ceiling_cps == 0;
+        self.belt = (ke_unset as u8 * belt::KE_UNSET) | (limits_unset as u8 * belt::LIMITS_UNSET);
+        self.unset_flag = limits_unset as u8 * limits::flag::UNSET;
+        // Resolved here, so the tick tests nothing. While a limit is unset
+        // the belt refuses every closed mode at the CONTROL ahead of any
+        // phase that reads these (`unset_limits_never_reach_a_closed_tick`):
+        // an unset ceiling stays 0 with the move speed under it, and an
+        // unset cap reads as the overcurrent trip, the board's guard, which
+        // OpenLoop's limiter then holds under.
+        let c = lp.speed_ceiling_cps;
+        let v = lp.velocity_limit_cps;
+        lp.velocity_limit_cps = if v == 0 { c } else { v.min(c) };
+        if lim.current_limit_counts == 0 {
+            lim.current_limit_counts = lim.oc_trip_counts;
+        }
         // Q8.8 to Q.12: selected here, so the tick tests nothing
         self.r_loop_q12 = match self.motor.r_q12 {
             0 => (self.loop_current.i_kp_q88 as u32) << 4,
             r => r as u32,
         };
+        let m = &self.motor;
+        self.brush_rc_q12 = bemf::brush_rc_q12(m.r_brush_q12, m.brush_cps, m.r_q12);
+        self.brush_lo_cps = m.brush_cps as i32 - bemf::BRUSH_SPAN_CPS;
         let th = &self.calib_thermal;
         // a body node needs both its words: a tau alone is a gain of 0, a
         // gain alone would ride a one-period leak

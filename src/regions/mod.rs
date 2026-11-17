@@ -12,7 +12,8 @@
 //!   PROFILE   0x280..0x2C0  ( 64 B) - read-profile span words (sec 5.2)
 //!   BURST     0x2C0..0x3C0  (256 B) - RO paged shunt-capture readback
 //!   TELEMETRY-EXT 0x3C0..0x400 (64 B) - RO from host: health, the taps'
-//!                                       floor, the winding estimate
+//!                                       floor, the winding estimate, the
+//!                                       velocity reference
 //!
 //! Owners go through `RegionStorage::with`/`with_mut` on the storage cell.
 //! Cross-domain readers that must avoid forming `&T` (aliasing-sensitive
@@ -30,7 +31,7 @@ pub mod telemetry_ext;
 pub use burst::{BurstRegs, BurstWindow};
 pub use calib::{
     CalibGear, CalibKinematics, CalibMotor, CalibMotorExt, CalibPot, CalibRegs, CalibSense,
-    CalibSenseExt, CalibStamp, CalibThermal, CalibWinding,
+    CalibSenseExt, CalibStamp, CalibThermal,
 };
 pub use config::{
     BaudRate, ConfigCommon, ConfigFaultCfg, ConfigFusion, ConfigLimits, ConfigLoopCurrent,
@@ -109,17 +110,16 @@ impl ControlTableCell {
             cfg.common.baud_rate_idx = defaults.baud.as_idx();
             cfg.common.response_deadline_us = defaults.response_deadline_us;
             // Core-owned safe defaults; gains stay at their zero seed so
-            // every loop boots inert. Enum defaults are discriminant 0.
-            // Trajectory limits are clamps, not gains - zero would pin the
-            // profile at 0 and keep the loops inert even once gains land.
+            // every loop boots inert. Enum defaults are discriminant 0. The
+            // current cap and the speed ceiling stay 0, unset: no compiled
+            // value is right for an unknown motor, so every closed mode is
+            // refused until calibration writes them.
             cfg.loop_current.duty_max_q15 = config::DEFAULT_DUTY_MAX_Q15;
-            cfg.loop_position.velocity_limit_cps = config::DEFAULT_VELOCITY_LIMIT_CPS;
             cfg.loop_position.accel_limit_q88 = config::DEFAULT_ACCEL_LIMIT_Q88;
             cfg.loop_position.pos_deadband_counts = config::DEFAULT_POS_DEADBAND_COUNTS;
             cfg.fusion.l1_q016 = config::DEFAULT_L1_Q016;
             cfg.fusion.l2_q88 = config::DEFAULT_L2_Q88;
             cfg.fusion.l3_q88 = config::DEFAULT_L3_Q88;
-            cfg.limits.current_limit_counts = current.current_limit_counts;
             cfg.limits.drive_polarity = config::DEFAULT_DRIVE_POLARITY;
             cfg.limits.stall_omega_max_cps = config::DEFAULT_STALL_OMEGA_MAX_CPS;
             cfg.limits.stall_time_ticks = config::DEFAULT_STALL_TIME_TICKS;
@@ -389,12 +389,13 @@ mod tests {
     #[test]
     fn calib_layout_keeps_the_host_written_blocks_contiguous() {
         use super::calib::addr::{
-            gear, kinematics, motor, motor_ext, pot, pwm, sense, sense_ext, stamp, thermal, winding,
+            gear, kinematics, motor, motor_ext, pot, pwm, sense, sense_ext, stamp, thermal,
         };
         assert_eq!(motor::R_Q12, super::CALIB_BASE_ADDR);
         assert_eq!(motor::KE_VPC_Q, 0x08A);
-        assert_eq!(winding::R0_Q12, 0x08C);
-        assert_eq!(thermal::TH_RISE_Q016, 0x08E);
+        assert_eq!(motor::R_BRUSH_Q12, 0x08C);
+        assert_eq!(motor::BRUSH_CPS, 0x08E);
+        assert_eq!(thermal::TH_RISE_Q016, 0x090);
         assert_eq!(thermal::NTC_K2_Q24, 0x09A);
         assert_eq!(motor_ext::KE_UVS_PER_RAD, 0x09C);
         assert_eq!(pot::RAW_MIN, 0x0A0);
@@ -484,9 +485,11 @@ mod tests {
     /// reserved tail, past the deleted ident switch's byte: chunks then
     /// count, so one WRITE sets the row and arms; every earlier address and
     /// the region size stay put, and a write to the old switch is refused.
+    /// The loop-margin stimulus's two fields follow the count, the last
+    /// CONTROL fields.
     #[test]
     fn control_tel_arm_appends_after_pos_lut() {
-        use super::control::addr::{pos_lut, tel};
+        use super::control::addr::{inject, pos_lut, tel};
         assert_eq!(pos_lut::POS_LUT_STATE, 0x1DE);
         assert_eq!(
             [
@@ -511,12 +514,18 @@ mod tests {
             "chunk1_addr",
             "chunk1_len",
             "tel_count",
+            "inject_accel_q88",
+            "inject_half_periods",
         ] {
             assert!(by(name).writable, "{name}");
         }
+        assert_eq!(
+            [inject::INJECT_ACCEL_Q88, inject::INJECT_HALF_PERIODS],
+            [0x1EC, 0x1EE]
+        );
         assert!(
             f.iter()
-                .all(|d| d.addr <= tel::TEL_COUNT || d.addr >= 0x200)
+                .all(|d| d.addr <= inject::INJECT_HALF_PERIODS || d.addr >= 0x200)
         );
     }
 
@@ -530,7 +539,7 @@ mod tests {
     #[test]
     fn telemetry_lands_the_scans_at_the_tick_block_front() {
         use super::telemetry::addr::{estimates, limits, refs, tick};
-        use super::telemetry_ext::addr::{health, limits_ext, therm};
+        use super::telemetry_ext::addr::{health, inject, limits_ext, therm};
         assert_eq!(
             [tick::POS, tick::VREF_RAW, tick::VBUS_RAW, tick::NTC_RAW],
             [0x224 + 20, 0x23A, 0x23C, 0x23E]
@@ -568,6 +577,7 @@ mod tests {
         assert_eq!(health::STACK_FREE_MIN, 0x3C8);
         assert_eq!(limits_ext::WINDOW_V_FLOOR_Q15, 0x3CA);
         assert_eq!([therm::T_NTC_CC, therm::THERM_FLAGS], [0x3CC, 0x3CE]);
+        assert_eq!(inject::OMEGA_REF_CPS, 0x3D0);
         assert_eq!(
             core::mem::size_of::<super::TelemetryRegs>(),
             super::TELEMETRY_REGION_SIZE as usize
@@ -577,7 +587,13 @@ mod tests {
         for name in ["tick_over_count", "tick_lost_count", "tel_drop_count"] {
             assert!(by(name).writable, "{name} is host-clearable");
         }
-        for name in ["tick_load_mean_q15", "stack_free_min", "pos", "tick_flags"] {
+        for name in [
+            "tick_load_mean_q15",
+            "stack_free_min",
+            "pos",
+            "tick_flags",
+            "omega_ref_cps",
+        ] {
             assert!(!by(name).writable, "{name} must stay RO");
         }
     }

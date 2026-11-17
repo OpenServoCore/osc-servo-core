@@ -4,7 +4,7 @@
 //! behavior against a crude integer plant.
 
 use super::phases::fast;
-use super::phases::loops::{duty_limit, faults, limits};
+use super::phases::loops::{self, duty_limit, faults, limits};
 use super::*;
 use crate::budget::Events;
 use crate::estimator::{FusionObs, OmegaBlend, bemf, bias, omega_blend, window};
@@ -12,7 +12,7 @@ use crate::math::q_mul;
 use crate::regions::config::{StallResponse, ms_ticks};
 use crate::regions::control::Mode;
 use crate::regions::telemetry::tick_flag;
-use crate::traits::{ControlIo, DecayMode, Motor, MotorCmd, Sensors, TelStream};
+use crate::traits::{ControlIo, Motor, MotorCmd, Sensors, TelStream};
 use crate::{ControlTable, RegionStorage, SensorFrame, Shared, TelemetryTick};
 use crate::{adc, pos_lut};
 
@@ -30,10 +30,11 @@ const TIMING: KernelTiming = KernelTiming {
     dt_med_q32: ((1u64 << 32) / 2000) as u32,
     vbus_scale_q15: VBUS_SCALE_Q15,
     bias_brake_min_ticks: 600,
-    v_trough_min_ticks: 0,
     bemf_min_ticks: 0,
     bridge_min_ticks: 27,
     i_settle_gain: window::SettleGain::UNITY,
+    // the development board's sense chain
+    brush_dev_max: bemf::brush_dev_max(60, 14_884, 3300),
 };
 
 struct FakeSensors;
@@ -92,6 +93,7 @@ fn seed(shared: &Shared) {
         c.loop_velocity.j_ff_q88 = 0;
         c.loop_position.p_kp_q88 = 256;
         c.loop_position.pos_deadband_counts = 8;
+        c.loop_position.speed_ceiling_cps = 3000;
         c.loop_position.velocity_limit_cps = 3000;
         c.loop_position.accel_limit_q88 = 50 << 8;
         c.limits.current_limit_counts = 1200;
@@ -104,7 +106,6 @@ fn seed(shared: &Shared) {
         c.limits.stall_tau_trip_counts = 1200;
         c.limits.oc_trip_counts = 2400;
         c.limits.oc_trip_ticks = 4;
-        c.limits.openloop_decay = DecayMode::Slow;
         c.limits.openloop_zero_brake = false;
         c.limits.thermal_tau_s = 4;
         c.thermal.cutoff_cc = 10000;
@@ -147,8 +148,8 @@ fn vbus_raw(vmotor: u16) -> u16 {
     ((vmotor as u32 * 32768).div_ceil(VBUS_SCALE_Q15)) as u16
 }
 
-/// Slow-decay frames: the trough scan lands in the brake phase, so the shunt
-/// reads its offset there.
+/// The trough scan lands in the brake phase, so the shunt reads its offset
+/// there.
 fn frame(pos: u16, current: u16) -> SensorFrame {
     SensorFrame {
         pos,
@@ -185,10 +186,11 @@ fn run_to<T: TelStream>(k: &mut Kernel<FakeIo, T>, sh: &Shared, f: SensorFrame, 
 }
 
 /// Ticks `f` through the first period's VELOCITY phase, where the band and
-/// the current reference first land: a servo enabled from boot drives from
-/// the last of these ticks on.
+/// the current reference first land, and the tick after it, whose write
+/// takes them first: a servo enabled from boot drives from the last of
+/// these ticks on.
 fn to_first_command(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame) {
-    for _ in 0..=phase::VELOCITY {
+    for _ in 0..=phase::VELOCITY + 1 {
         k.on_scan(f, sh);
     }
 }
@@ -558,6 +560,16 @@ mod deadman {
             && matches!(k.io.motor.last, Some(MotorCmd::Disabled))
     }
 
+    /// The tick the countdown runs out on: RAIL raises the lapse after
+    /// that tick's write, and the next write is off.
+    fn lapses(k: &mut K, sh: &Shared, f: SensorFrame) {
+        k.on_scan(f, sh);
+        assert_eq!(k.faults.mask(), faults::BIT_DEADMAN);
+        assert!(matches!(k.io.motor.last, Some(MotorCmd::Drive { .. })));
+        k.on_scan(f, sh);
+        assert!(lapsed(k));
+    }
+
     /// Bus silence under torque latches `deadman` and the drive goes off,
     /// published as code 9 on bit 7; it stays off under torque until the
     /// enable edge acks it, which restarts the countdown from the field.
@@ -568,8 +580,7 @@ mod deadman {
         let mut k = rig(&sh, 400);
         scan(&mut k, &sh, f, 395);
         assert!(drives(&k));
-        k.on_scan(f, &sh);
-        assert!(lapsed(&k));
+        lapses(&mut k, &sh, f);
         run_to(&mut k, &sh, f, phase::SPARE_A);
         sh.table.with(|t| {
             assert_eq!(t.telemetry.mode.fault_code, faults::CODE_DEADMAN);
@@ -594,8 +605,7 @@ mod deadman {
         assert_eq!(k.faults.mask(), faults::BIT_DEADMAN);
         scan(&mut k, &sh, f, 395);
         assert!(drives(&k), "the ack clears the fault");
-        k.on_scan(f, &sh);
-        assert!(lapsed(&k));
+        lapses(&mut k, &sh, f);
     }
 
     /// An instruction dispatched at tick 300 reloads: the RAIL at 305
@@ -609,8 +619,7 @@ mod deadman {
         sh.bus_touch();
         scan(&mut k, &sh, f, 405);
         assert!(drives(&k));
-        k.on_scan(f, &sh);
-        assert!(lapsed(&k));
+        lapses(&mut k, &sh, f);
     }
 
     /// A stream from tick 100 holds the 300 ticks left; released at 1100,
@@ -627,8 +636,7 @@ mod deadman {
         k.tel.streaming = false;
         scan(&mut k, &sh, f, 295);
         assert!(drives(&k));
-        k.on_scan(f, &sh);
-        assert!(lapsed(&k));
+        lapses(&mut k, &sh, f);
     }
 
     /// From 0 at the enable edge, a write of 400 landing with its touch at
@@ -652,9 +660,270 @@ mod deadman {
         assert!(drives(&k), "a field written under torque trips nothing");
         scan(&mut k, &sh, f, 415 - 22);
         assert!(drives(&k));
-        k.on_scan(f, &sh);
-        assert!(lapsed(&k));
+        lapses(&mut k, &sh, f);
     }
+
+    // --- The loop-margin stimulus ----------------------------------------
+
+    /// The cruise, c/s, and the stimulus the rig sets: 2 c/s per period
+    /// over half-periods of 10, a 10 c/s peak.
+    const CRUISE: i32 = 1000;
+    const SLOPE: i32 = 2;
+    const HALF: u16 = 10;
+    /// Periods in one cycle of the triangle.
+    const CYCLE: usize = 2 * HALF as usize;
+
+    /// Velocity mode at the cruise from the boot tick, a burst streaming
+    /// under a loaded dead-man, the velocity loop's gains 0 so the current
+    /// reference is the feed-forward alone and no limit binds, then `cfg`;
+    /// run to the cruise.
+    fn inject_rig(sh: &Shared, cfg: impl FnOnce(&mut ControlTable)) -> K {
+        let mut k = rig(sh, u16::MAX);
+        sh.table.with_mut(|t| {
+            let l = &mut t.control.lifecycle;
+            l.mode = Mode::Velocity;
+            l.goal_velocity = CRUISE;
+            t.config.loop_velocity.v_kp_q88 = 0;
+            t.config.loop_velocity.v_ki_q412 = 0;
+            t.control.inject.inject_accel_q88 = (SLOPE << 8) as u16;
+            t.control.inject.inject_half_periods = HALF;
+            cfg(t);
+        });
+        k.tel.streaming = true;
+        let f = frame(2000, BIAS);
+        for _ in 0..40 {
+            period(&mut k, sh, f);
+        }
+        k
+    }
+
+    /// One medium period to its PUBLISH; the reference less the profile's
+    /// speed, csQ16.
+    fn period(k: &mut K, sh: &Shared, f: SensorFrame) -> i32 {
+        k.on_scan(f, sh);
+        run_to(k, sh, f, phase::SPARE_A);
+        let u = sh.table.with(|t| t.telemetry_ext.inject.omega_ref_cps);
+        assert_eq!(u, k.medium.omega_ref_q16, "PUBLISH carries the reference");
+        u - k.medium.traj.omega_star_q16()
+    }
+
+    fn injected<const N: usize>(k: &mut K, sh: &Shared) -> [i32; N] {
+        core::array::from_fn(|_| period(k, sh, frame(2000, BIAS)))
+    }
+
+    /// The stimulus is the triangle on the cruise: steps of the slope every
+    /// period, turning at +/-slope x half / 2, a cycle of two halves, mean
+    /// 0; the profile stays at the cruise under it.
+    #[test]
+    fn the_stimulus_rides_the_velocity_reference_as_a_triangle() {
+        let sh = Shared::new();
+        let mut k = inject_rig(&sh, |_| {});
+        assert_eq!(k.medium.traj.omega_star_q16(), CRUISE << 16);
+        let d = injected::<{ 2 * CYCLE }>(&mut k, &sh);
+        let peak = (SLOPE * HALF as i32 / 2) << 16;
+        assert_eq!(d.iter().max(), Some(&peak));
+        assert_eq!(d.iter().min(), Some(&-peak));
+        assert!(d.windows(2).all(|w| (w[1] - w[0]).abs() == SLOPE << 16));
+        assert!(d.windows(CYCLE + 1).all(|w| w[0] == w[CYCLE]));
+        assert_eq!(d[..CYCLE].iter().sum::<i32>(), 0);
+        assert_eq!(k.medium.traj.omega_star_q16(), CRUISE << 16);
+    }
+
+    /// Off is the profile's speed exactly: no burst, no loaded dead-man,
+    /// either field 0, a limit flag but the permit, a mode but Velocity.
+    #[test]
+    fn the_stimulus_needs_a_burst_a_loaded_deadman_and_no_limit_but_the_permit() {
+        let off = |cfg: fn(&mut ControlTable), streaming: bool| {
+            let sh = Shared::new();
+            let mut k = inject_rig(&sh, cfg);
+            k.tel.streaming = streaming;
+            // the gate is RAIL's, for the next period
+            period(&mut k, &sh, frame(2000, BIAS));
+            injected::<{ 2 * CYCLE }>(&mut k, &sh)
+        };
+        let none = [0; 2 * CYCLE];
+        assert_eq!(off(|_| {}, false), none, "no burst");
+        assert_eq!(
+            off(|t| t.control.lifecycle.bus_deadman_ticks = 0, true),
+            none,
+            "no dead-man"
+        );
+        assert_eq!(off(|t| t.control.inject.inject_accel_q88 = 0, true), none);
+        assert_eq!(
+            off(|t| t.control.inject.inject_half_periods = 0, true),
+            none
+        );
+        // a goal under the feed-forward caps the reference: GOAL and CEILING
+        assert_eq!(
+            off(|t| t.control.lifecycle.goal_current = 1, true),
+            none,
+            "a limit holds the command"
+        );
+        assert_ne!(off(|_| {}, true), none);
+
+        // the permit lease alone leaves it on
+        let sh = Shared::new();
+        let mut k = inject_rig(&sh, |_| {});
+        write_permit(&sh);
+        period(&mut k, &sh, frame(2000, BIAS));
+        assert_eq!(limit_flags(&sh), limits::flag::PERMIT);
+        assert_ne!(injected::<{ 2 * CYCLE }>(&mut k, &sh), none);
+
+        // Position mode never injects: the reference is the position loop's
+        let f = frame(2000, BIAS);
+        let run = |accel: u16| {
+            let sh = Shared::new();
+            let mut k = inject_rig(&sh, |t| {
+                t.control.lifecycle.mode = Mode::Position;
+                t.control.lifecycle.goal_position = 2400;
+                t.control.inject.inject_accel_q88 = accel;
+            });
+            core::array::from_fn::<i32, { 2 * CYCLE }, _>(|_| {
+                run_to(&mut k, &sh, f, phase::SPARE_A);
+                k.on_scan(f, &sh);
+                k.medium.omega_ref_q16
+            })
+        };
+        assert_eq!(run((SLOPE << 8) as u16), run(0));
+    }
+
+    /// The phase steps only on a period that injects: a gated stretch
+    /// holds it, and the triangle resumes where it stopped.
+    #[test]
+    fn a_gated_period_holds_the_stimulus_phase() {
+        let sh = Shared::new();
+        let mut k = inject_rig(&sh, |_| {});
+        let before = injected::<7>(&mut k, &sh);
+        k.tel.streaming = false;
+        // the period whose RAIL first reads no burst still injects
+        let last = period(&mut k, &sh, frame(2000, BIAS));
+        assert_eq!(injected::<5>(&mut k, &sh), [0; 5]);
+        k.tel.streaming = true;
+        // nor does the first one after the burst resumes
+        assert_eq!(period(&mut k, &sh, frame(2000, BIAS)), 0);
+        let after = injected::<CYCLE>(&mut k, &sh);
+
+        let sh = Shared::new();
+        let mut k = inject_rig(&sh, |_| {});
+        let plain = injected::<{ 8 + CYCLE }>(&mut k, &sh);
+        assert_eq!(plain[..7], before[..]);
+        assert_eq!(plain[7], last);
+        assert_eq!(plain[8..], after[..]);
+    }
+
+    /// The summed reference stays inside the speed ceiling at every field
+    /// value.
+    #[test]
+    fn the_stimulus_is_clamped_to_the_speed_ceiling() {
+        let lim = CRUISE + 5;
+        let sh = Shared::new();
+        let mut k = inject_rig(&sh, |t| {
+            t.config.loop_position.speed_ceiling_cps = lim as u16;
+        });
+        let d = injected::<{ 2 * CYCLE }>(&mut k, &sh);
+        assert_eq!(d.iter().max(), Some(&((lim - CRUISE) << 16)));
+        assert_eq!(d.iter().min(), Some(&((-SLOPE * HALF as i32 / 2) << 16)));
+
+        for (accel, half) in [
+            (u16::MAX, u16::MAX),
+            (u16::MAX, 512),
+            (u16::MAX, 511),
+            (1, 1),
+        ] {
+            let sh = Shared::new();
+            let mut k = inject_rig(&sh, |t| {
+                t.control.inject.inject_accel_q88 = accel;
+                t.control.inject.inject_half_periods = half;
+            });
+            for _ in 0..600 {
+                period(&mut k, &sh, frame(2000, BIAS));
+                let u = k.medium.omega_ref_q16;
+                assert!(u.unsigned_abs() <= 3000 << 16, "{accel} {half}: {u}");
+            }
+        }
+    }
+
+    /// The kernel reads the slope at most 0x7FFF and the half-period at
+    /// most 512: at both ceilings the triangle's peak is 0x7FFF x 256 in
+    /// Q8.8, exactly i32's last whole c/s in csQ16 (32767 c/s), and a field
+    /// above either ceiling runs as the ceiling. A 0 cruise under the
+    /// table's widest speed ceiling shows the whole triangle unclamped.
+    #[test]
+    fn the_stimulus_reads_its_fields_at_most_at_their_ceilings() {
+        let wide = |accel: u16, half: u16| {
+            let sh = Shared::new();
+            let mut k = inject_rig(&sh, |t| {
+                t.control.lifecycle.goal_velocity = 0;
+                t.config.loop_position.speed_ceiling_cps = 32767;
+                t.control.inject.inject_accel_q88 = accel;
+                t.control.inject.inject_half_periods = half;
+            });
+            injected::<1100>(&mut k, &sh)
+        };
+        let peak = 0x7FFF << 16;
+        for (accel, half) in [(0x7FFF, 512), (0x8000, 512), (u16::MAX, 600)] {
+            let d = wide(accel, half);
+            assert_eq!(d.iter().max(), Some(&peak), "{accel} {half}");
+            assert_eq!(d.iter().min(), Some(&-peak), "{accel} {half}");
+            assert!(d.windows(1025).all(|w| w[0] == w[1024]), "{accel} {half}");
+            assert!(d.windows(2).all(|w| (w[1] - w[0]).abs() == 0x7FFF << 8));
+        }
+        assert_eq!(wide(u16::MAX, 2), wide(0x7FFF, 2));
+        assert_eq!(wide(256, 600), wide(256, 512));
+    }
+
+    /// Either field 0 is the production image's Velocity arm exactly, the
+    /// gate's other inputs all open: nothing sums and nothing clamps, so a
+    /// profile above a speed ceiling lowered mid-run comes down at the
+    /// accel limit as the default image's does.
+    #[test]
+    fn a_stimulus_not_asked_for_leaves_the_velocity_arm_alone() {
+        for (accel, half) in [(0, 0), (0, HALF), ((SLOPE << 8) as u16, 0)] {
+            let sh = Shared::new();
+            let mut k = inject_rig(&sh, |t| {
+                t.control.inject.inject_accel_q88 = accel;
+                t.control.inject.inject_half_periods = half;
+            });
+            assert_eq!(k.medium.traj.omega_star_q16(), CRUISE << 16);
+            write_config(&sh, |t| t.config.loop_position.speed_ceiling_cps = 500);
+            let mut above = 0;
+            for _ in 0..40 {
+                assert_eq!(period(&mut k, &sh, frame(2000, BIAS)), 0, "{accel} {half}");
+                above += (k.medium.omega_ref_q16 > 500 << 16) as u32;
+            }
+            assert!(above > 1, "{accel} {half}: the profile came down at once");
+            assert_eq!(k.medium.omega_ref_q16, 500 << 16);
+        }
+    }
+}
+
+/// The production image accepts the loop-margin stimulus's fields and
+/// ignores them: a Velocity cruise under a loaded dead-man keeps the
+/// profile's speed as its reference, and `omega_ref_cps` reads 0.
+#[cfg(not(feature = "deadman"))]
+#[test]
+fn the_injection_fields_are_ignored_without_the_feature() {
+    let f = frame(2000, BIAS);
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        let l = &mut t.control.lifecycle;
+        l.torque_enable = true;
+        l.mode = Mode::Velocity;
+        l.goal_velocity = 1000;
+        l.bus_deadman_ticks = u16::MAX;
+        t.control.inject.inject_accel_q88 = 2 << 8;
+        t.control.inject.inject_half_periods = 10;
+    });
+    let mut k = kernel();
+    for _ in 0..100 {
+        run_to(&mut k, &sh, f, phase::SPARE_A);
+        k.on_scan(f, &sh);
+        assert_eq!(k.medium.omega_ref_q16, k.medium.traj.omega_star_q16());
+        sh.table
+            .with(|t| assert_eq!(t.telemetry_ext.inject.omega_ref_cps, 0));
+    }
+    assert_eq!(k.medium.omega_ref_q16, 1000 << 16);
 }
 
 fn limit_flags(sh: &Shared) -> u8 {
@@ -910,6 +1179,9 @@ fn ack_clears_then_relatches_while_condition_persists() {
     }
     k.on_scan(frame(2000, BIAS + 3000), &sh);
     assert_eq!(k.faults.mask(), 0);
+    // the ack lands after that tick's write; the next one drives
+    assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
+    k.on_scan(frame(2000, BIAS + 3000), &sh);
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     // the overcurrent persists: a fresh window re-latches
     for _ in 0..5 {
@@ -931,7 +1203,9 @@ fn oc_gap_rearms_the_window() {
         t.config.limits.current_limit_counts = u16::MAX;
     });
     let mut k = kernel();
-    k.on_scan(frame(2000, BIAS + 3000), &sh); // warmup: invalid window
+    // up to the first drive: no window read yet
+    to_first_command(&mut k, &sh, frame(2000, BIAS + 3000));
+    assert_eq!(k.faults.mask(), 0);
     for _ in 0..3 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
     }
@@ -947,30 +1221,29 @@ fn oc_gap_rearms_the_window() {
 }
 
 #[test]
-fn openloop_duty_passthrough_clamped_with_decay() {
+fn openloop_duty_passthrough_clamped() {
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
-        t.config.limits.openloop_decay = DecayMode::Fast;
     });
     let mut k = kernel();
     settle(&mut k, &sh, frame(2000, BIAS));
     match last_cmd(&k) {
-        MotorCmd::Drive { decay, .. } => {
-            assert_eq!(written_duty(&k), 8000);
-            assert!(matches!(decay, DecayMode::Fast));
-        }
+        MotorCmd::Drive { .. } => assert_eq!(written_duty(&k), 8000),
         other => panic!("expected Drive, got {other:?}"),
     }
-    // duty_max clamps the passthrough at the next medium boundary, at once
+    // duty_max clamps the passthrough at the next medium boundary, at once:
+    // the write after its CONTROL phase
     write_config(&sh, |t| t.config.loop_current.duty_max_q15 = 5000);
     while k.phase != 0 {
         k.on_scan(frame(2000, BIAS), &sh);
         assert_eq!(written_duty(&k), 8000);
     }
+    k.on_scan(frame(2000, BIAS), &sh);
+    assert_eq!(written_duty(&k), 8000);
     k.on_scan(frame(2000, BIAS), &sh);
     assert_eq!(written_duty(&k), 5000);
 }
@@ -980,6 +1253,7 @@ fn duty_max_write_caps_the_closed_loop_at_the_rail_phase() {
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
+        unfolded(t);
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 1200;
@@ -990,7 +1264,8 @@ fn duty_max_write_caps_the_closed_loop_at_the_rail_phase() {
         k.on_scan(frame(2000, BIAS), &sh);
     }
     assert!(written_duty(&k) > 32000, "duty={}", written_duty(&k));
-    // the take leaves the clamp alone; the next RAIL phase prepares it
+    // the take leaves the clamp alone; the next RAIL phase prepares it for
+    // the write after it
     write_config(&sh, |t| t.config.loop_current.duty_max_q15 = 8000);
     run_to(&mut k, &sh, frame(2000, BIAS), phase::SPARE_A);
     k.on_scan(frame(2000, BIAS), &sh);
@@ -1000,6 +1275,8 @@ fn duty_max_write_caps_the_closed_loop_at_the_rail_phase() {
         k.on_scan(frame(2000, BIAS), &sh);
         assert!(written_duty(&k) > 32000);
     }
+    k.on_scan(frame(2000, BIAS), &sh);
+    assert!(written_duty(&k) > 32000, "the RAIL tick");
     k.on_scan(frame(2000, BIAS), &sh);
     let d = written_duty(&k);
     assert!((7900..=8000).contains(&d), "duty={d}");
@@ -1015,12 +1292,11 @@ fn openloop_zero_duty_drives_zero_when_brake_flag_clear() {
         t.control.lifecycle.goal_duty = 0;
     });
     let mut k = kernel();
+    // the boot tick writes off; its CONTROL phase's command drives the next
+    k.on_scan(frame(2000, BIAS), &sh);
     k.on_scan(frame(2000, BIAS), &sh);
     match last_cmd(&k) {
-        MotorCmd::Drive { decay, .. } => {
-            assert_eq!(written_duty(&k), 0);
-            assert!(matches!(decay, DecayMode::Slow));
-        }
+        MotorCmd::Drive { .. } => assert_eq!(written_duty(&k), 0),
         other => panic!("expected Drive, got {other:?}"),
     }
 }
@@ -1043,6 +1319,7 @@ fn openloop_zero_goal_drops_the_held_current() {
     sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 0);
     run_to(&mut k, &sh, frame(2000, BIAS + 200), 0);
     k.on_scan(frame(2000, BIAS + 200), &sh);
+    k.on_scan(frame(2000, BIAS + 200), &sh);
     assert_eq!(drive_duty(&k), Some(0));
     assert_eq!(k.fast.i_meas_last, 0);
 }
@@ -1058,6 +1335,7 @@ fn openloop_zero_duty_brakes_when_flag_set() {
         t.config.limits.openloop_zero_brake = true;
     });
     let mut k = kernel();
+    k.on_scan(frame(2000, BIAS), &sh);
     k.on_scan(frame(2000, BIAS), &sh);
     assert!(matches!(last_cmd(&k), MotorCmd::Brake));
     assert_eq!(k.fast.duty_q15, 0);
@@ -1083,6 +1361,9 @@ fn openloop_endstop_brakes_instead_of_coasting() {
     );
     assert_eq!(k.fast.duty_q15, 0);
     sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -8000);
+    // the goal lands at this CONTROL phase, after its write
+    k.on_scan(frame(4095, BIAS), &sh);
+    assert!(matches!(last_cmd(&k), MotorCmd::Brake));
     k.on_scan(frame(4095, BIAS), &sh);
     match last_cmd(&k) {
         MotorCmd::Drive { .. } => assert!(written_duty(&k) < 0, "duty {}", written_duty(&k)),
@@ -1131,6 +1412,7 @@ fn the_next_measure_reads_the_written_width() {
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = false);
     run_to(&mut k, &sh, frame(2000, BIAS), 0);
+    k.on_scan(frame(2000, BIAS), &sh);
     k.on_scan(frame(2000, BIAS), &sh);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     assert_eq!(k.fast.ticks, 0);
@@ -1228,14 +1510,23 @@ fn reversed_polarity_negates_vdiff() {
     to_first_command(&mut k, &sh, frame(2000, BIAS));
     k.on_scan(frame(2000, BIAS), &sh);
     assert_eq!(k.fast.vdiff_last, -(3000 - 40));
-    // the rewire lands with the fast half of the configuration
+    // the rewire lands with the take, after the take tick's measurement
     write_config(&sh, |t| t.config.limits.drive_polarity = true);
     while k.phase != phase::SPARE_A {
         k.on_scan(frame(2000, BIAS), &sh);
         assert_eq!(k.fast.vdiff_last, -(3000 - 40));
     }
     k.on_scan(frame(2000, BIAS), &sh);
+    assert_eq!(k.fast.vdiff_last, -(3000 - 40));
+    k.on_scan(frame(2000, BIAS), &sh);
     assert_eq!(k.fast.vdiff_last, 3000 - 40);
+}
+
+/// The seed's 3000 c/s ceiling at its speed gain folds Current mode's band
+/// at every speed (the fold binds from `ceiling - cap / kp`): the ceiling
+/// for a Current-mode test of something else, where the fold never binds.
+fn unfolded(t: &mut ControlTable) {
+    t.config.loop_position.speed_ceiling_cps = loops::trajectory::VEL_CAP_CPS;
 }
 
 #[test]
@@ -1243,6 +1534,7 @@ fn current_mode_clamps_goal_to_i_lim() {
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
+        unfolded(t);
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 5000;
@@ -1250,13 +1542,7 @@ fn current_mode_clamps_goal_to_i_lim() {
     let mut k = kernel();
     to_first_command(&mut k, &sh, frame(2000, BIAS));
     assert_eq!(k.medium.i_ref_cc, 1200);
-    assert!(matches!(
-        last_cmd(&k),
-        MotorCmd::Drive {
-            decay: DecayMode::Slow,
-            ..
-        }
-    ));
+    assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     // the goal is read at the next CONTROL phase and clamped at the VELOCITY
     // phase after it
     sh.table
@@ -1266,6 +1552,35 @@ fn current_mode_clamps_goal_to_i_lim() {
     assert_eq!(k.medium.i_ref_cc, 1200);
     k.on_scan(frame(2000, BIAS), &sh);
     assert_eq!(k.medium.i_ref_cc, -1200);
+}
+
+/// With no speed gain the speed fold reads 0 at every speed, so Current
+/// mode delivers nothing: at rest the band closes both sides, the goal
+/// clamps to 0, and `limit_flags` names the fold.
+#[test]
+fn current_mode_with_no_speed_gain_delivers_nothing() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.config.loop_velocity.v_kp_q88 = 0;
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = 5000;
+    });
+    let mut k = kernel();
+    to_first_command(&mut k, &sh, frame(2000, BIAS));
+    assert_eq!(k.medium.i_band, IBand { lo: 0, hi: 0 });
+    assert_eq!(k.medium.i_ref_cc, 0);
+    for _ in 0..4 * DECIM_MED {
+        k.on_scan(frame(2000, BIAS), &sh);
+        assert_eq!(k.medium.i_ref_cc, 0);
+    }
+    assert_eq!(limit_flags(&sh), limits::flag::SPEED);
+    assert_eq!(
+        sh.table.with(|t| t.telemetry.estimates.i_lim_counts),
+        1200,
+        "the composed limit is published, not the folded sides"
+    );
 }
 
 /// One Current-mode lift across a 40-tick shunt floor, and the three ticks
@@ -1378,6 +1693,43 @@ fn the_first_reading_after_a_dropped_pulse_never_reaches_the_current_loop() {
     assert!(put_out_high.duty[1] < put_out_zero.duty[1]);
 }
 
+/// The timer loads a motor write at the next update event, at the crest or
+/// the trough, so a write past the trough lands inside the drive pulse the
+/// crest scan samples and builds that pulse from two commands. A write that
+/// lands before the trough builds every pulse from one. The write is the
+/// tick's first act after the window take and cannot wait for the medium
+/// step: it drives the command the previous tick's medium step left, so a
+/// reference that lands at VELOCITY drives from the next tick.
+#[test]
+fn the_motor_write_never_waits_for_the_medium_step() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = 120;
+        t.calib.sense.i_window_min_ticks = 64;
+    });
+    let mut k = kernel();
+    // the window reads the reference: the loop holds its command
+    let along = frame(2000, BIAS + 120);
+    to_first_command(&mut k, &sh, along);
+    ticks(&mut k, &sh, along, 40);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.goal_current = 200);
+    run_to(&mut k, &sh, along, phase::CONTROL);
+    run_to(&mut k, &sh, along, phase::VELOCITY);
+    let held = k.fast.duty_q15;
+    k.on_scan(along, &sh);
+    assert_eq!(k.cmd.i_ref_cc, 200, "the reference did not land");
+    assert_eq!(
+        k.fast.duty_q15, held,
+        "the motor write took the reference its own tick's medium step landed"
+    );
+    k.on_scan(along, &sh);
+    assert!(k.fast.duty_q15 > held, "the new reference never drove");
+}
+
 /// Under the shunt floor no window reports, and the command is the
 /// reference through the winding's resistance on top of the Ke
 /// feed-forward: `r_q12 x i_ref`, nothing integrated. Fed a zero current
@@ -1423,7 +1775,7 @@ fn the_command_never_integrates_under_the_shunt_floor() {
         sh.table.with_mut(|t| t.control.lifecycle.goal_current = g);
         run_to(k, &sh, rest, phase::CONTROL);
         run_to(k, &sh, rest, phase::VELOCITY);
-        k.on_scan(rest, &sh);
+        ticks(k, &sh, rest, 2);
     };
     goal(0, &mut k);
     assert_eq!(k.fast.duty_q15, 0, "a zero reference kept a width");
@@ -1467,10 +1819,12 @@ fn under_the_floor_the_command_is_the_reference_through_the_winding() {
     to_first_command(&mut k, &sh, rest);
     let (mut lo, mut hi) = (i32::MAX, i32::MIN);
     for _ in 0..4000 {
+        // the write takes the command the last medium step left
+        let (want, i_ref) = (blind_duty(&k, 8192), k.cmd.i_ref_cc);
         k.on_scan(rest, &sh);
-        assert_eq!(k.fast.duty_q15, blind_duty(&k, 8192));
+        assert_eq!(k.fast.duty_q15, want);
         assert!(k.fast.ticks < 100, "{} ticks", k.fast.ticks);
-        assert_eq!(k.fast.i_meas_last as i32, k.cmd.i_ref_cc);
+        assert_eq!(k.fast.i_meas_last as i32, i_ref);
         lo = lo.min(k.cmd.i_ref_cc);
         hi = hi.max(k.cmd.i_ref_cc);
     }
@@ -1510,7 +1864,9 @@ fn the_band_under_the_floor_holds_at_most_the_floors_volts_over_r() {
         run_to(&mut k, &sh, rest, phase::VELOCITY);
         k.on_scan(rest, &sh);
         assert_eq!(k.cmd.i_ref_cc, goal as i32);
-        assert_eq!(k.fast.duty_q15, blind_duty(&k, 8192), "{goal}");
+        let want = blind_duty(&k, 8192);
+        k.on_scan(rest, &sh);
+        assert_eq!(k.fast.duty_q15, want, "{goal}");
         if k.fast.ticks >= FLOOR {
             continue;
         }
@@ -1634,8 +1990,42 @@ fn an_unidentified_winding_is_commanded_through_the_loops_own_gain() {
         .with_mut(|t| t.control.lifecycle.goal_current = 200);
     run_to(&mut k, &sh, rest, phase::CONTROL);
     run_to(&mut k, &sh, rest, phase::VELOCITY);
-    k.on_scan(rest, &sh);
+    ticks(&mut k, &sh, rest, 2);
     assert_eq!(k.fast.ticks, 120);
+}
+
+/// The take resolves the brush term from the stored pair: the size capped
+/// at half the stored winding, off under the fade's span, and the fade's
+/// low end under the full-weight speed; a commit moves both.
+#[test]
+fn the_take_resolves_the_brush_term() {
+    let sh = Shared::new();
+    seed(&sh);
+    let r = sh.table.with(|t| t.calib.motor.r_q12);
+    let mut k = kernel();
+    let rest = frame(2000, BIAS);
+    ticks(&mut k, &sh, rest, 2 * DECIM_MED as u32);
+    let span = bemf::BRUSH_SPAN_CPS;
+    assert_eq!((k.cfg.brush_rc_q12, k.cfg.brush_lo_cps), (0, -span));
+    for (x, cps, want) in [
+        (1093, 2540, (1093, 1516)),
+        (r, 2540, ((r >> 1) as i32, 1516)),
+        (1093, 1023, (0, -1)),
+        (1093, 1024, (1093, 0)),
+        (0, 2540, (0, 1516)),
+        (0, 0, (0, -span)),
+    ] {
+        write_config(&sh, |t| {
+            t.calib.motor.r_brush_q12 = x;
+            t.calib.motor.brush_cps = cps;
+        });
+        ticks(&mut k, &sh, rest, 2 * DECIM_MED as u32);
+        assert_eq!(
+            (k.cfg.brush_rc_q12, k.cfg.brush_lo_cps),
+            want,
+            "{x} at {cps}"
+        );
+    }
 }
 
 /// The winding estimate's bench MG90 constant (the NTC on a board in room
@@ -2270,6 +2660,8 @@ fn position_error_latches_after_persistence() {
         }
     }
     assert_eq!(k.faults.mask(), faults::BIT_POSITION_ERROR);
+    // raised in the medium step, after this tick's write: the next is off
+    k.on_scan(frame(500, BIAS), &sh);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
 }
 
@@ -2343,44 +2735,21 @@ fn trough_bias_tracks_only_inside_slow_drive_windows() {
         f.current_trough = BIAS + 500;
         f
     };
-    // Fast decay: the trough IS the drive window. The decay lands at a
-    // medium boundary, so it goes in ahead of the drive.
-    write_config(&sh, |t| t.config.limits.openloop_decay = DecayMode::Fast);
-    ticks(&mut k, &sh, frame(2000, BIAS), DECIM_MED as u32);
+    // full scale: the idle leg never leaves CCR 0, no off phase. The slew
+    // up to it passes through brake troughs, so it runs on the bias.
     sh.table.with_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
-        t.control.lifecycle.goal_duty = 8000;
+        t.control.lifecycle.goal_duty = i16::MAX;
     });
-    ticks(&mut k, &sh, shifted(), 3000);
-    assert!(matches!(
-        last_cmd(&k),
-        MotorCmd::Drive {
-            decay: DecayMode::Fast,
-            ..
-        }
-    ));
-    assert_eq!(published_bias(&sh), BIAS);
-    // full-scale Slow: idle leg never leaves CCR 0, no off phase. Reached
-    // under Fast: a Slow slew up to it passes through brake troughs.
-    sh.table
-        .with_mut(|t| t.control.lifecycle.goal_duty = i16::MAX);
-    settle(&mut k, &sh, shifted());
-    assert_eq!(published_bias(&sh), BIAS);
-    write_config(&sh, |t| t.config.limits.openloop_decay = DecayMode::Slow);
+    settle(&mut k, &sh, frame(2000, BIAS));
     ticks(&mut k, &sh, shifted(), 3000);
     assert_eq!(drive_duty(&k), Some(i16::MAX));
     assert_eq!(published_bias(&sh), BIAS);
-    // a partial Slow window: the trough is the brake phase, the tracker follows
+    // a partial window: the trough is the brake phase, the tracker follows
     sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
     periods(&mut k, &sh, shifted(), BIAS_SETTLE_PERIODS);
-    assert!(matches!(
-        last_cmd(&k),
-        MotorCmd::Drive {
-            decay: DecayMode::Slow,
-            ..
-        }
-    ));
+    assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     assert_eq!(published_bias(&sh), BIAS + 500);
 }
 
@@ -2768,17 +3137,18 @@ fn stream_rows_hold_the_last_valid_window_while_the_drive_pushes() {
     let sh = Shared::new();
     let mut k = tel_settled_at_control(&sh);
     // drive_ticks(1000) = 37, under the 100-tick floors: windows go
-    // invalid one tick later (the first tick still measures the period the
-    // last valid command drove) while the drive still pushes
+    // invalid two ticks later (the CONTROL tick's write still drives the
+    // last valid command, and the tick after measures its period) while
+    // the drive still pushes
     sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 1000);
     for _ in 0..16 {
         k.on_scan(frame(2000, BIAS + 300), &sh);
     }
     let r = rows(&k);
-    assert_eq!(r[0], (300, 2960, 293));
-    assert!(r[1..].iter().all(|&row| row == (300, 2960, 37)), "{r:?}");
+    assert_eq!(r[..2], [(300, 2960, 293); 2]);
+    assert!(r[2..].iter().all(|&row| row == (300, 2960, 37)), "{r:?}");
     assert!(
-        k.tel.rows[1..]
+        k.tel.rows[2..]
             .iter()
             .all(|t| t.tick_flags & tick_flag::I_VALID == 0)
     );
@@ -2788,16 +3158,17 @@ fn stream_rows_hold_the_last_valid_window_while_the_drive_pushes() {
 fn stream_current_reads_zero_once_nothing_drives() {
     let sh = Shared::new();
     let mut k = tel_settled_at_control(&sh);
-    // disable: the first tick measures the period the last drive command
-    // drove, the 15 after it read no current; vdiff keeps its hold
+    // disable: the first two ticks measure the periods the last drive
+    // command drove (the CONTROL tick's write still drives it), the 14
+    // after read no current; vdiff keeps its hold
     sh.table
         .with_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..16 {
         k.on_scan(frame(2000, BIAS + 200), &sh);
     }
     let r = rows(&k);
-    assert_eq!(r[0], (200, 2960, 293));
-    assert!(r[1..].iter().all(|&row| row == (0, 2960, 0)), "{r:?}");
+    assert_eq!(r[..2], [(200, 2960, 293); 2]);
+    assert!(r[2..].iter().all(|&row| row == (0, 2960, 0)), "{r:?}");
     assert_eq!(k.fast.i_meas_last, 0);
 }
 
@@ -2895,7 +3266,7 @@ struct CloseAtObserver {
 impl CloseAtObserver {
     fn new() -> Self {
         Self {
-            obs: bemf::BemfObs::new(),
+            obs: bemf::BemfObs::new(TIMING.brush_dev_max),
             blend: OmegaBlend::new(),
             boxcar: None,
             duty: 0,
@@ -2914,6 +3285,7 @@ impl CloseAtObserver {
         self.boxcar = self.obs.close(
             self.duty,
             r_hat(sh),
+            0,
             k.cfg.motor.recip_ke_q,
             TIMING.recip_arr_q24,
         );
@@ -3055,7 +3427,7 @@ struct PlainPairing {
 impl PlainPairing {
     fn new() -> Self {
         Self {
-            obs: bemf::BemfObs::new(),
+            obs: bemf::BemfObs::new(TIMING.brush_dev_max),
             valid: true,
             run: 0,
         }
@@ -3862,11 +4234,14 @@ fn hold_parks_releases_and_reparks() {
         .with_mut(|t| t.control.lifecycle.goal_position = 2100);
     let mut saw_move = false;
     let mut reparked = false;
+    let mut moving = false;
     for _ in 0..20_000u32 {
+        // the write takes the drive kind the last tick's TRAJECTORY left
+        let was_moving = moving;
         run_plant(&mut k, &sh, &mut plant, 1);
-        let moving = k.medium.traj.omega_star_q16() != 0;
-        if moving {
-            saw_move = true;
+        moving = k.medium.traj.omega_star_q16() != 0;
+        saw_move |= moving;
+        if was_moving {
             assert!(!matches!(last_cmd(&k), MotorCmd::Brake), "park mid-move");
         }
         if saw_move && !moving && matches!(last_cmd(&k), MotorCmd::Brake) {
@@ -4951,6 +5326,7 @@ fn current_mode_endstop_unwinds_duty_to_zero() {
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
+        unfolded(t);
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 300;
@@ -5523,7 +5899,7 @@ fn write_across_the_span(sh: &Shared) {
 fn fields_new(k: &Kernel<FakeIo>) -> [bool; 3] {
     let c = &k.cfg;
     assert_eq!(
-        c.ke_unset,
+        crate::kernel::config::belt::refuses(c.belt, Mode::Position),
         c.motor.recip_ke_q == 0,
         "the belt reads the boxcar's Ke"
     );
@@ -5532,6 +5908,98 @@ fn fields_new(k: &Kernel<FakeIo>) -> [bool; 3] {
         c.limits.stall_time_ticks == 400,
         c.motor.recip_ke_q == 0,
     ]
+}
+
+/// While a limit is unset the kernel's copy holds the ceiling at 0 with the
+/// move speed under it, and the cap at the overcurrent trip, the guard
+/// OpenLoop's limiter holds under. The take lands at SPARE_A and the belt
+/// refuses every closed mode at the next CONTROL, ahead of TRAJECTORY,
+/// LIMITS and VELOCITY, the phases that read either: the ticks between,
+/// and the CONTROL tick's write, still drive on the band and reference
+/// built before the take, and none after drives at all, so no closed-loop
+/// tick runs on an unset limit.
+#[test]
+fn unset_limits_never_reach_a_closed_tick() {
+    const _: () = assert!(
+        phase::CONTROL < phase::TRAJECTORY
+            && phase::TRAJECTORY < phase::LIMITS
+            && phase::LIMITS < phase::VELOCITY
+            && phase::VELOCITY < phase::SPARE_A
+    );
+    let f = frame(2000, BIAS);
+    for mode in [Mode::Current, Mode::Velocity, Mode::Position] {
+        for cap in [true, false] {
+            let sh = Shared::new();
+            seed(&sh);
+            sh.table.with_mut(|t| {
+                let l = &mut t.control.lifecycle;
+                l.mode = mode;
+                l.goal_current = 150;
+                l.goal_velocity = 800;
+                l.goal_position = 3000;
+                l.torque_enable = true;
+            });
+            let mut k = kernel();
+            periods(&mut k, &sh, f, 4);
+            let case = (mode, cap);
+            assert!(
+                matches!(k.cmd.drive, fast::Drive::Closed { .. }),
+                "{case:?}"
+            );
+            assert_eq!((k.cfg.belt, k.cfg.unset_flag), (0, 0), "{case:?}");
+            write_config(&sh, |t| {
+                if cap {
+                    t.config.limits.current_limit_counts = 0;
+                } else {
+                    t.config.loop_position.speed_ceiling_cps = 0;
+                }
+            });
+            run_to(&mut k, &sh, f, phase::SPARE_A);
+            k.on_scan(f, &sh);
+            let (lp, lim) = (k.cfg.loop_position, k.cfg.limits);
+            let held = if cap {
+                (2400, 3000, 3000)
+            } else {
+                (1200, 0, 0)
+            };
+            assert_eq!(
+                (
+                    lim.current_limit_counts,
+                    lp.speed_ceiling_cps,
+                    lp.velocity_limit_cps
+                ),
+                held,
+                "{case:?}: the copy"
+            );
+            assert_eq!(k.cfg.belt, config::belt::LIMITS_UNSET, "{case:?}");
+            assert_eq!(k.cfg.unset_flag, limits::flag::UNSET, "{case:?}");
+            assert!(
+                !config::belt::refuses(k.cfg.belt, Mode::OpenLoop),
+                "{case:?}"
+            );
+            while k.phase != phase::CONTROL {
+                k.on_scan(f, &sh);
+                assert!(
+                    matches!(k.cmd.drive, fast::Drive::Closed { .. }),
+                    "{case:?}: the band of the take's period"
+                );
+            }
+            for n in 0..2 * DECIM_MED {
+                k.on_scan(f, &sh);
+                assert!(matches!(k.cmd.drive, fast::Drive::Off), "{case:?} tick {n}");
+                // the CONTROL tick's write ran on the band built before
+                // the take
+                assert_eq!(
+                    matches!(last_cmd(&k), MotorCmd::Disabled),
+                    n != 0,
+                    "{case:?} tick {n}"
+                );
+            }
+            assert_eq!(k.faults.code(), faults::CODE_DATA, "{case:?}");
+            let flags = sh.table.with(|t| t.telemetry.limits.limit_flags);
+            assert_ne!(flags & limits::flag::UNSET, 0, "{case:?}");
+        }
+    }
 }
 
 #[test]
@@ -5612,7 +6080,6 @@ const SPAN_BYTES: usize = (SPAN_END - SPAN_START) as usize;
 /// The next committed set: the table's span new in every word, every value
 /// still valid for its field.
 fn next_set(sh: &Shared) -> [u32; SPAN_BYTES / 4] {
-    use crate::regions::config::addr::limits::OPENLOOP_ZERO_BRAKE;
     let mut words = [0u32; SPAN_BYTES / 4];
     sh.table.with(|t| {
         // SAFETY: the table is repr(C) bytes, the span word-aligned.
@@ -5621,12 +6088,9 @@ fn next_set(sh: &Shared) -> [u32; SPAN_BYTES / 4] {
             *w = unsafe { p.add(SPAN_START as usize / 4 + i).read() };
         }
     });
-    let bool_word = (OPENLOOP_ZERO_BRAKE - SPAN_START) as usize / 4;
-    for (i, w) in words.iter_mut().enumerate() {
-        // byte 0 of each word is a plain integer, but for the one bool, whose
-        // neighbour is reserved
-        let shift = if i == bool_word { 8 } else { 0 };
-        *w = w.wrapping_add(1 << shift);
+    for w in words.iter_mut() {
+        // byte 0 of each word is a plain integer
+        *w = w.wrapping_add(1);
     }
     words
 }
@@ -5987,7 +6451,8 @@ struct Phased {
     k: Kernel<FakeIo>,
     cmds: [(u8, i16); PHASED_TICKS],
     twin: [(u8, i16); PHASED_TICKS],
-    /// Ticks run before the first CONTROL phase after the write.
+    /// Ticks run through the first CONTROL phase after the write: that
+    /// tick's write still drives the command before it.
     boundary: usize,
 }
 
@@ -6015,7 +6480,7 @@ fn phased(setup: fn(&mut ControlTable), write: fn(&mut ControlTable), phase: u8)
         k,
         cmds,
         twin: twin_cmds,
-        boundary: ((DECIM_MED - phase) % DECIM_MED) as usize,
+        boundary: ((DECIM_MED - phase) % DECIM_MED) as usize + 1,
     }
 }
 
@@ -6081,6 +6546,7 @@ fn mode_change_lands_at_the_control_phase() {
             t.control.lifecycle.mode = Mode::Current;
             t.control.lifecycle.goal_current = 300;
             t.control.lifecycle.goal_duty = 8000;
+            unfolded(t);
         },
         |t| t.control.lifecycle.mode = Mode::OpenLoop,
         restarts_from_the_floor,
@@ -6237,4 +6703,40 @@ fn the_slow_stages_take_one_period_each() {
             (due + SLOW + med, false, true),
         ]
     );
+}
+
+/// The position loop's output clamps at the speed ceiling, not at the move
+/// speed: the profile cruises at `velocity_limit_cps`, and a shaft held
+/// back behind it is asked for more, up to the ceiling, so it can catch
+/// up. The seed's ceiling is 3000 c/s; the move speed here is 300. On main
+/// the clamp is the move speed and the loop never asks over 300 c/s.
+#[test]
+fn a_held_shaft_is_asked_over_the_move_speed_up_to_the_ceiling() {
+    const MOVE_CPS: i32 = 300;
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.config.loop_position.velocity_limit_cps = MOVE_CPS as u16;
+        t.config.fault_cfg.pos_error_counts = u16::MAX;
+        t.control.lifecycle.goal_position = 3000;
+        t.control.lifecycle.torque_enable = true;
+    });
+    let mut k = kernel();
+    let mut plant = Plant::new(500);
+    run_plant(&mut k, &sh, &mut plant, 8_000);
+    plant.frozen = true;
+    run_plant(&mut k, &sh, &mut plant, 800);
+    plant.frozen = false;
+    let mut asked = i32::MIN;
+    for _ in 0..400 {
+        run_plant(&mut k, &sh, &mut plant, 1);
+        asked = asked.max(k.medium.omega_ref_q16);
+    }
+    assert_eq!(k.faults.mask(), 0);
+    assert!(
+        asked > (MOVE_CPS + 5) << 16,
+        "the loop asks at most {:.1} c/s of a held shaft, the move speed {MOVE_CPS}",
+        asked as f64 / 65536.0
+    );
+    assert!(asked <= 3000 << 16, "{asked}");
 }
