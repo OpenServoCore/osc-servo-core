@@ -89,87 +89,116 @@ pub const EVENT_REGIMES: usize = Regime::EVENT_ROWS.len();
 /// Kernel tick body with no event on it, per regime and phase: the longest
 /// a window may show.
 ///
-/// M, every gated window's ticks by drive arm, on the image the table
-/// ships with, a closing tick booked apart, 5 runs: Open over the Open
-/// ticks, Closed over the Closed ticks, OpenLoop over the openloop
-/// window's OpenLoop ticks. A report-only window feeds no row. Each cell
-/// is its measured maximum with the rule's margin; the bodies hold the
-/// tick block's work and every phase's stages. The LIMITS column carries
-/// [`SPEED_FOLD`] and [`UNSET_FLAG`] on top, the SPEED column
-/// [`BRUSH_TERM`], and every cell [`WRITE_FIRST`], which the measurement
-/// predates.
+/// M, every gated window's ticks by drive arm, the TEL windows' plain
+/// ticks among them, a closing tick booked apart, one run of the budgets
+/// hardware test on a `scripts/build-image.sh` bench image of this stack,
+/// which carries the window-current work, so each cell upper-bounds the
+/// kernels below it: Open over the Open ticks, Closed over the Closed
+/// ticks, OpenLoop over the openloop window's OpenLoop ticks. A
+/// report-only window feeds no row. Each cell is its measured maximum
+/// with the rule's margin; the bodies hold the tick block's work, the
+/// entry on the injected group, the window term off the reading, the motor
+/// write ahead of the voltage side, the reversal's no-reading test, the
+/// wait for the crest scan and every phase's stages, RAIL's window term on
+/// the rail among them. The Closed and OpenLoop rows carry
+/// [`WINDOW_CARRY`] on top, every row [`DEADMAN`], phase TRAJECTORY
+/// [`PARK_GATE`] and phases TRAJECTORY and VELOCITY [`HELD`], which the
+/// measurement predates.
 /// Phase SLOW off its due period is a plain tick; the due body is
 /// [`SLOW_DUE`].
 pub const KERNEL: [[u32; PHASES]; REGIMES] = with_e_cells([
-    [684, 1002, 849, 912, 534, 915, 519, 699, 510, 537],
-    [1269, 1635, 1605, 1500, 1422, 1614, 1092, 1395, 1155, 1236],
-    [1254, 1611, 1125, 1446, 1089, 1455, 1062, 1269, 1053, 1134],
+    [942, 1176, 1053, 1374, 834, 1239, 810, 969, 795, 855],
+    [1401, 1719, 1694, 1685, 1608, 1694, 1242, 1434, 1224, 1500],
+    [1365, 1638, 1218, 1605, 1218, 1605, 1200, 1380, 1185, 1302],
 ]);
 
 /// The same bodies' mean over a window: the most it may show.
 ///
 /// M: per phase the largest window mean over the same windows and ticks,
 /// judged over [`MEAN_MIN_BODIES`], with the rule's margin, at most the
-/// maximum's row (OpenLoop phase 5: the bodies barely vary); the LIMITS
-/// column with [`SPEED_FOLD`] and [`UNSET_FLAG`], the SPEED column with
-/// [`BRUSH_TERM`] and every cell with [`WRITE_FIRST`], as the maximum's.
+/// maximum's row (Open phase 5, OpenLoop phases 0, 3, 5 and 7: the bodies
+/// barely vary); with [`WINDOW_CARRY`], [`DEADMAN`], [`PARK_GATE`] and
+/// [`HELD`], as the maximum's.
 pub const KERNEL_MEAN: [[u32; PHASES]; REGIMES] = with_e_cells([
-    [618, 985, 818, 886, 498, 902, 486, 675, 476, 501],
-    [1201, 1543, 1547, 1443, 1388, 1460, 1015, 1179, 1005, 1176],
-    [1244, 1546, 1111, 1446, 1074, 1455, 1045, 1263, 1036, 1121],
+    [931, 1171, 1039, 1224, 821, 1239, 790, 957, 771, 834],
+    [1364, 1619, 1593, 1628, 1556, 1650, 1197, 1348, 1179, 1437],
+    [1365, 1579, 1212, 1605, 1212, 1605, 1196, 1380, 1178, 1300],
 ]);
 
-/// E, on the LIMITS column of every regime, maximum and mean: Current
-/// mode's speed fold under the speed ceiling, where the measured phase
-/// had none. Matched release builds, each path through the phase priced
-/// as [`REFRESH`]: Current mode's longest, the stall permit's with the
-/// fold binding, 26 more instructions (five loads and stores, sixteen
-/// ALU, one multiply, four more taken transfers), 82.25 HCLK, with no
-/// permit 80.25; Position and Velocity take the mode test and the fold's
-/// one compare, 15.75, and OpenLoop 27. Torque off in Current mode runs
-/// the fold too, so the Open row carries it. The longest delta plus 10%,
-/// rounded up; the bench must refill the rows.
-pub const SPEED_FOLD: u32 = 91;
+/// E, on every Closed and OpenLoop cell, maximum and mean, and on
+/// [`WRITE_DONE`] and [`FRAME_DONE`]: the window term's carry
+/// (`WindowTerm::take`) on the reading ahead of the write. An Open tick
+/// measures a window its own arm left undriven and takes no reading. The
+/// take loads the carry, adds it and stores the new one, a halfword each:
+/// 8.5 HCLK priced on the executed path of the release image with the
+/// fetch model ([`REFRESH`]), no credit for the rounding RAIL no longer
+/// adds; plus 10%, rounded up. The bench must refill the rows.
+pub const WINDOW_CARRY: u32 = 10;
 
-/// E, on the LIMITS column of every regime, maximum and mean: the `UNSET`
-/// bit the configuration take leaves for `limit_flags`, where the measured
-/// phase composed none. Matched release builds, priced as [`REFRESH`]: one
-/// load and one OR on the tail every path through the phase shares, 5.25
-/// HCLK. The delta plus 10%, rounded up; the bench must refill the rows.
-/// CONTROL's belt, one shift where a mode match was, prices 9.25 to 15.25
-/// under the measured phase on every steady path and keeps its row.
-pub const UNSET_FLAG: u32 = 6;
+/// E, on every cell by phase, maximum and mean: the bus dead-man (kernel
+/// sec 2.7), against the image without it. Priced on the executed path of
+/// the release image with the fetch model ([`REFRESH`]): the streaming
+/// flag the step takes, a load and a load, 6.5 HCLK on every phase but
+/// TRAJECTORY's, whose path is unchanged; CONTROL on top the generation's
+/// read, 8.5, the countdown's period inline, 56.75 on its dearest path (a
+/// lapse), and its start on the enable edge, 11.75, with no credit for the
+/// branch the period shares with the edge's test. Plus 10%, rounded up.
+/// The bench must refill the rows.
+pub const DEADMAN: [u32; PHASES] = [92, 8, 0, 8, 8, 8, 8, 8, 8, 8];
 
-/// E, on the SPEED column by regime ([`Regime`] order), maximum and mean:
-/// the brush term in the back-EMF close, where the measured phase had
-/// none. The weight runs on every SPEED tick, so the Open row carries it,
-/// about 33 HCLK; a driven tick also folds the valid half's deviation, the
-/// average's step, the bound and the product, about 121 in all on the
-/// fade. Priced on the executed path of the release image with the fetch
-/// model ([`REFRESH`]); each row that plus 10%. The bench must refill the
-/// rows.
-pub const BRUSH_TERM: [u32; REGIMES] = [37, 134, 134];
+/// E, on phase TRAJECTORY of every regime, maximum and mean: the hold's
+/// load gate (`position::unloaded`), against the image without it. Priced
+/// on the executed path of the release image with the fetch model
+/// ([`REFRESH`]): within twice the band of a stopped goal, the disturbance
+/// and the friction level loaded, a word and a halfword, and eight ALU
+/// (three for the magnitude, the shift, the compare, its sense, the join,
+/// and one the allocation moved into the dwell's compare), 22.5 HCLK; off
+/// that path the same instructions as before. Every regime, since a Position
+/// hold can run on an Open tick (parked) and on an OpenLoop one (the first
+/// TRAJECTORY after a mode change from OpenLoop). Plus 10%, rounded up.
+/// The bench must refill the rows.
+pub const PARK_GATE: u32 = 25;
 
-/// E, on every cell, maximum and mean: the motor write ahead of the
-/// voltage side and the medium step, where the measured tick wrote last.
-/// Every tick keeps the measured command for the work after the write: its
-/// duty and held current before the write, one load and two stores, and
-/// its width and bridge state after it, three loads and three stores; the
-/// voltage side reloads the three, takes the window floors again (two
-/// loads, four compares) and the current reading across the write (one
-/// store, one load). Priced on the executed path of the release image with
-/// the fetch model ([`REFRESH`]), 60 HCLK on every arm, plus 10%,
+/// E, on phases TRAJECTORY and VELOCITY of every regime, maximum and mean:
+/// the loaded hold (`Life::Held`, the velocity integral frozen), against
+/// the image with the load gate. Priced on the executed path of the
+/// release image with the fetch model ([`REFRESH`]), from the phase's entry
+/// to its return. TRAJECTORY, dearest at rest where the hold is taken: the
+/// hold's kind out of the two flags, two ALU (403.25 HCLK against 401.25
+/// held or driven in the zone, 364.75 against 362.75 parked); past the
+/// zone 401.25 as before, and a moving profile skips the band's multiply
+/// for the same 576. VELOCITY, on a driven period: the freeze's test, two
+/// ALU, and the integral's saturation one taken transfer where the image
+/// without it falls through, less a taken transfer in its clamp, 6 HCLK; a
+/// held period skips the charge. Every regime, as [`PARK_GATE`]. Plus 10%,
 /// rounded up. The bench must refill the rows.
-pub const WRITE_FIRST: u32 = 66;
+pub const HELD: [u32; PHASES] = held_cells();
+
+const fn held_cells() -> [u32; PHASES] {
+    let mut cells = [0; PHASES];
+    cells[phase::TRAJECTORY as usize] = 3;
+    cells[phase::VELOCITY as usize] = 7;
+    cells
+}
 
 const fn with_e_cells(mut rows: [[u32; PHASES]; REGIMES]) -> [[u32; PHASES]; REGIMES] {
+    let mut p = 0;
+    while p < PHASES {
+        rows[Regime::Closed as usize][p] += WINDOW_CARRY;
+        rows[Regime::OpenLoop as usize][p] += WINDOW_CARRY;
+        let mut r = 0;
+        while r < REGIMES {
+            rows[r][p] += DEADMAN[p];
+            r += 1;
+        }
+        p += 1;
+    }
     let mut r = 0;
     while r < REGIMES {
-        rows[r][phase::LIMITS as usize] += SPEED_FOLD + UNSET_FLAG;
-        rows[r][phase::SPEED as usize] += BRUSH_TERM[r];
+        rows[r][phase::TRAJECTORY as usize] += PARK_GATE;
         let mut p = 0;
         while p < PHASES {
-            rows[r][p] += WRITE_FIRST;
+            rows[r][p] += HELD[p];
             p += 1;
         }
         r += 1;
@@ -195,11 +224,13 @@ pub const MEAN_MIN_BODIES: u32 = 100;
 /// word) and the unset limits' 56.25 (the belt over both limits, the
 /// `UNSET` byte and the cap's resolution: 22 more instructions on the
 /// longest path, thirteen loads and stores, most of them spills, and ten
-/// ALU, one taken transfer fewer); the row keeps its earlier, larger price
-/// until the probe re-prices it.
+/// ALU, one taken transfer fewer). The window term's fence and
+/// conductance add at most 54.75 over it (the take's net on matched
+/// release disassembly: seven loads and stores, two multiplies, six ALU,
+/// no credit for three fewer transfers), so the path is under 836, the row.
 /// The fetch model prices loads/stores at 3.25, ALU at 2, multiplies at
 /// 10, taken transfers at 6, and call plus return at 12 HCLK.
-pub const REFRESH: u32 = 824;
+pub const REFRESH: u32 = 836;
 
 /// Code layout on top of every kernel row, maximum and mean: one source
 /// compiles to tick bodies that differ by register allocation and block
@@ -281,27 +312,17 @@ pub const TEL_LANE_MEAN: u32 = 124;
 /// DECIM_SLOW periods): the permit lease, undervoltage and the two heats,
 /// on top of the phase's row, per regime. M: the due bodies' maximum over
 /// the phase's plain maximum that sets its row, every gated window with no
-/// TEL, 5 runs, with the rule's margin: Open 608 over 471; Closed 1146
-/// over 1044, the maximum from the openloop window, its OpenLoop ticks
-/// booked Closed.
-pub const SLOW_DUE: [u32; EVENT_REGIMES] = [185, 150];
+/// TEL, on the image and run of [`KERNEL`], with the rule's margin: Open
+/// 876 over 762, the 1M write window's; Closed 1305 over 1194, the
+/// stepping window's.
+pub const SLOW_DUE: [u32; EVENT_REGIMES] = [162, 159];
 
 /// The second stage on the next period's SLOW phase: the NTC's check and
 /// quadratic, the two rise multiplies, the cutoff fault and the winding
-/// resistance (`Medium::r_hat`: two multiplies and three stores). M as
-/// [`SLOW_DUE`], over the Closed row the stage is budgeted on: 1416, the
-/// openloop window's, over 1044; plus [`R_AT_TEMPERATURE`], which the
-/// measurement predates.
-pub const SLOW_FINISH: u32 = 420 + R_AT_TEMPERATURE;
-
-/// E, over the measured finish: the winding resistance read at the
-/// estimate's temperature over 25.00 C, where the measured stage raised
-/// the stored value by the rise alone. Matched release builds, the
-/// stage's common path priced as [`REFRESH`]: 13 more instructions (one
-/// load, ten ALU, one fewer taken transfer, and the caller's two loads),
-/// 25.75 HCLK. The delta plus 10%, rounded up; the bench must refill the
-/// finish.
-pub const R_AT_TEMPERATURE: u32 = 29;
+/// resistance read at the estimate's temperature (`Medium::r_hat`). M as
+/// [`SLOW_DUE`], over the Closed row the stage is budgeted on: 1584, the
+/// stepping window's, over 1194.
+pub const SLOW_FINISH: u32 = 438;
 
 /// The tick-load counters' close every `kernel::HEALTH_CLOSE_TICKS` ticks, on top
 /// of the tick it lands on, and the catch-up it adds after a lost tick.
@@ -319,27 +340,70 @@ pub const CATCH_UP: u32 = 111;
 
 /// Interrupt entry and exit around a stamped body: trampoline and prologue
 /// to the entry stamp, epilogue and exit after the exit stamp. M: 37 + 43
-/// (interrupt timing images, two runs, min == max).
+/// (interrupt timing images, two runs, min == max), on the scan DMA's
+/// vector; the tick's ADC vector is the same trampoline.
 pub const ENTRY_EXIT: u32 = 80;
-/// Its entry share, the scan TC to the entry stamp.
-pub const ENTRY: u32 = 37;
+/// The injected group's end (JEOC), which starts a tick, to the entry
+/// stamp. E: the stamps of a streaming-entry bench image, 93 to 110 HCLK
+/// past the crest over about 930,000 driven ticks, less JEOC's 56 past it
+/// by the reference manual's arithmetic (`providers::sensors::scan`); the
+/// least, 37, is the trampoline's measured share above.
+pub const ENTRY: u32 = 54;
 
-/// The next scans land in the tick block this long after the scan TC that
-/// starts a tick, each at its first slot (`providers::sensors::scan` on the
-/// chip asserts the geometry): the trough scan half a period on, the crest
-/// scan a period on, each less the crest scan's length.
-pub const NEXT_TROUGH: u32 = 832;
-pub const NEXT_CREST: u32 = 2032;
+/// Past the injected group's end, each at the HCLK the chip's geometry
+/// asserts (`providers::sensors::scan`): the trough's update event, which
+/// loads a motor write that lands before it; the crest scan's end, which
+/// the tick waits for after its write; and the next trough and crest
+/// scans' first slot in the tick block.
+pub const WRITE_DEADLINE: u32 = 1144;
+pub const CREST_SCAN_DONE: u32 = 424;
+pub const NEXT_TROUGH: u32 = 1200;
+pub const NEXT_CREST: u32 = 2456;
+
+/// Past the entry stamp, the latest the tick's motor write lands: the shunt
+/// from the injected group, the window take, the overcurrent trip, the
+/// drive arm and the compare stores. E: priced on the executed path of the
+/// release image with the fetch model ([`REFRESH`]): the Closed arm's
+/// dearest, a wide code, the settle band's lookup, an overcurrent count
+/// and every clamp of the current loop, 768.75 HCLK (709 with none);
+/// OpenLoop's, the duty limiter's call included, 704.5; and the window
+/// term ahead of the sign, two loads, a multiply, three ALU and the moved
+/// compare, 24.5. Plus 10%, rounded up; and [`WINDOW_CARRY`].
+pub const WRITE_DONE: u32 = 873 + WINDOW_CARRY;
 
 /// Past the entry stamp, the latest a tick moves the trough's samples out
-/// of the next trough scan's way. E: priced as [`TEL_POLL`], 96, plus 10%.
+/// of the next trough scan's way, at the tick's entry. E: priced as
+/// [`TEL_POLL`], 96, plus 10%.
 pub const TROUGH_DONE: u32 = 106;
 
 /// Past the entry stamp, the latest a tick reads the crest scan in the
 /// tick block or arms a TEL row's copy of it, before any stage that runs
 /// ahead of the fast step: RAIL's rail and pot reads behind a head and a
-/// two-chunk row. E: priced as [`TEL_POLL`], 1011, plus 10%.
-pub const FRAME_DONE: u32 = 1113;
+/// two-chunk row, the wait for the scan ([`SCAN_WAIT`]) apart. E: priced
+/// as [`TEL_POLL`], 1011, the window term ahead of the write, 24.5 as in
+/// [`WRITE_DONE`] (RAIL puts it on the rail after its reads), and the
+/// streaming flag the step takes ahead of the reads, 6.5 as in
+/// [`DEADMAN`], plus 10%; and [`WINDOW_CARRY`].
+pub const FRAME_DONE: u32 = 1147 + WINDOW_CARRY;
+
+/// E, on [`FRAME_DONE`] in the scan deadline, which the measured
+/// [`KERNEL`] rows do not reach: the tick entered on the injected group's
+/// end, where the priced reads entered on the scan's DMA. The entry clears
+/// JEOC and takes the shunt from the group; after the write it reads the
+/// timer's direction and keeps it, polls and clears the scan's TC, lands
+/// the crest taps and checks for a tap swap; the window take and the tail
+/// each test the late write. Priced on the executed path of the release
+/// image with the fetch model ([`REFRESH`]): 141.25 HCLK against the old
+/// entry's 99.75, plus 10%, rounded up.
+pub const STREAM_ENTRY: u32 = 46;
+
+/// E, on [`FRAME_DONE`] in the scan deadline by regime ([`Regime`] order):
+/// the wait for the crest scan after the write. At most
+/// [`CREST_SCAN_DONE`] less the least [`ENTRY`], 37, less the shortest
+/// path to the poll, priced as [`STREAM_ENTRY`] less 10%: a faulted Off
+/// tick's 257.5 HCLK, a Closed tick's endstop brake's 297.75; OpenLoop's
+/// shortest path passes the scan's end. Rounded up.
+pub const SCAN_WAIT: [u32; REGIMES] = [156, 120, 0];
 
 /// A hold runs Closed this long after its goal moves, then parks. M: the
 /// longest Closed episode after a 600-count step, 2899 / 3396 ticks
@@ -382,12 +446,14 @@ impl Body {
 ///
 /// M: r3-refill, each body's net maximum over every window, a 1M window's
 /// Deadline less [`spin_extra`], 3 runs: BreakWake 978 (TEL stepping),
-/// TxDone 305 (stepping), Deadline 5953 (the TEL chunk WRITE, arm10).
+/// TxDone 305 (stepping), Deadline 5953 (the TEL chunk WRITE, arm10); the
+/// Deadline with [`BUS_TOUCH`] and [`COMMIT_TOUCH`], which the measurement
+/// predates.
 pub const fn body(b: Body) -> u32 {
     match b {
         Body::BreakWake => 1026,
         Body::TxDone => 353,
-        Body::Deadline => 6132,
+        Body::Deadline => 6132 + BUS_TOUCH + COMMIT_TOUCH,
     }
 }
 
@@ -399,14 +465,25 @@ pub const fn body(b: Body) -> u32 {
 /// build-image.sh image: cargo hashes the path of every path dependency
 /// into the crate metadata, so the release layout links the ISR bodies in
 /// another function order than a checkout build, and the checkout's 243
-/// (stepping) does not transfer.
+/// (stepping) does not transfer. The Deadline with the touches, as the
+/// maximum's.
 pub const fn body_mean(b: Body) -> u32 {
     match b {
         Body::BreakWake => 794,
         Body::TxDone => 275,
-        Body::Deadline => 4721,
+        Body::Deadline => 4721 + BUS_TOUCH + COMMIT_TOUCH,
     }
 }
+
+/// E, on every frame dispatched to this servo and on the Deadline body that
+/// dispatches it, maximum and mean: the bus generation the dead-man reloads
+/// on (`Shared::bus_touch`). Priced on the executed path of the release
+/// image with the fetch model ([`REFRESH`]): the dispatch's arms join at
+/// one exit for it, a taken transfer and the base address's reload, 10,
+/// and the touch, 10.5; COMMIT_TOUCH, a commit's own touch, 10.5 on its
+/// longest path. Plus 10%, rounded up. The bench must refill the rows.
+pub const BUS_TOUCH: u32 = 23;
+pub const COMMIT_TOUCH: u32 = 12;
 
 /// Frame types, each the bus CPU of one exchange: every bus body from its
 /// break wake to the next frame's.
@@ -446,15 +523,16 @@ impl Frame {
 /// Read32 plus 5 us (payload streams by DMA). Write, E: Read32 plus the
 /// goal rules and commit (37 us) plus 8 us. GreadSlot, E: Read32 plus the
 /// chain bookkeeping and reclaim deadline (15 us). ConfigWrite, E: Write
-/// plus [`CONFIG_COUNT`].
+/// plus [`CONFIG_COUNT`]. Each with [`BUS_TOUCH`], a Write's and a
+/// ConfigWrite's with [`COMMIT_TOUCH`] too.
 pub const fn frame(f: Frame) -> u32 {
     match f {
-        Frame::Ping => 5520,
-        Frame::Read32 => 6000,
-        Frame::Read240 => 6240,
-        Frame::Write => 8160,
-        Frame::GreadSlot => 6720,
-        Frame::ConfigWrite => 8160 + CONFIG_COUNT,
+        Frame::Ping => 5520 + BUS_TOUCH,
+        Frame::Read32 => 6000 + BUS_TOUCH,
+        Frame::Read240 => 6240 + BUS_TOUCH,
+        Frame::Write => 8160 + BUS_TOUCH + COMMIT_TOUCH,
+        Frame::GreadSlot => 6720 + BUS_TOUCH,
+        Frame::ConfigWrite => 8160 + CONFIG_COUNT + BUS_TOUCH + COMMIT_TOUCH,
     }
 }
 
@@ -467,15 +545,16 @@ pub const CONFIG_COUNT: u32 = 23;
 
 /// The same frames' mean over a window. E: Read32 112 us (the v1 118.9 us
 /// less the third arm, which two-arm replies dropped); Ping, Read240, Write,
-/// GreadSlot and ConfigWrite shifted from it as in [`frame`].
+/// GreadSlot and ConfigWrite shifted from it as in [`frame`], with the
+/// touches.
 pub const fn frame_mean(f: Frame) -> u32 {
     match f {
-        Frame::Ping => 5136,
-        Frame::Read32 => 5376,
-        Frame::Read240 => 5616,
-        Frame::Write => 7152,
-        Frame::GreadSlot => 6096,
-        Frame::ConfigWrite => 7152 + CONFIG_COUNT,
+        Frame::Ping => 5136 + BUS_TOUCH,
+        Frame::Read32 => 5376 + BUS_TOUCH,
+        Frame::Read240 => 5616 + BUS_TOUCH,
+        Frame::Write => 7152 + BUS_TOUCH + COMMIT_TOUCH,
+        Frame::GreadSlot => 6096 + BUS_TOUCH,
+        Frame::ConfigWrite => 7152 + CONFIG_COUNT + BUS_TOUCH + COMMIT_TOUCH,
     }
 }
 

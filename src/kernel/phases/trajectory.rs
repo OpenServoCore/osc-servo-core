@@ -1,26 +1,33 @@
 use super::fast::Command;
 use super::loops::faults::FaultLatch;
 use super::loops::position::{self, HOLD_SETTLE_TICKS};
-#[cfg(feature = "deadman")]
+#[cfg(feature = "loop-margin")]
 use super::loops::trajectory;
 use super::{Life, Medium};
 use crate::kernel::config::KernelConfig;
-#[cfg(feature = "deadman")]
+#[cfg(feature = "loop-margin")]
 use crate::regions::config::ConfigLoopPosition;
 use crate::regions::control::Mode;
-#[cfg(feature = "deadman")]
+#[cfg(feature = "loop-margin")]
 use crate::regions::control::{INJECT_ACCEL_MAX_Q88, INJECT_HALF_PERIODS_MAX};
 
 impl Medium {
-    /// TRAJECTORY: the profile and the position loop.
+    /// TRAJECTORY: the profile and the position loop. One out-of-line body
+    /// with the profile step inlined, called straight from
+    /// `Kernel::on_tick`: one call where the step's frame and dispatch
+    /// would wrap a second, and `Medium::step` keeps its cold arms in
+    /// branch reach (v006-performance sec 3). Returns the step's "a SLOW
+    /// stage ran": never.
+    #[inline(never)]
+    #[rustc_align(4)]
     pub(in crate::kernel) fn trajectory(
         &mut self,
         cfg: &KernelConfig,
         faults: &FaultLatch,
         cmd: &mut Command,
-    ) {
+    ) -> bool {
         if self.life == Life::Off {
-            return;
+            return false;
         }
         let (lp, soft) = (&cfg.loop_position, &cfg.pos_soft);
         let life = &self.ctl.life;
@@ -35,10 +42,11 @@ impl Medium {
                     theta_hat,
                     self.band_gain_q4,
                     self.near_ticks == HOLD_SETTLE_TICKS,
+                    position::unloaded(self.fusion.tau_d_q16(), cfg.motor.fric_fc_counts),
                     lp,
                 );
                 self.omega_ref_q16 = out.omega_ref_q16;
-                self.life = if out.hold { Life::Parked } else { Life::Run };
+                self.life = Life::of_hold(out.park, out.hold);
                 self.near_ticks = if out.near {
                     self.near_ticks + (self.near_ticks < HOLD_SETTLE_TICKS) as u8
                 } else {
@@ -49,7 +57,7 @@ impl Medium {
                 self.traj
                     .step_velocity(life.goal_velocity, theta_hat, lp, soft);
                 self.omega_ref_q16 = self.traj.omega_star_q16();
-                #[cfg(feature = "deadman")]
+                #[cfg(feature = "loop-margin")]
                 if self.inj_on {
                     self.inject(lp);
                 }
@@ -58,10 +66,11 @@ impl Medium {
             Mode::Current | Mode::OpenLoop => self.life = Life::Run,
         }
         cmd.drive = self.drive(cfg, faults);
+        false
     }
 }
 
-#[cfg(feature = "deadman")]
+#[cfg(feature = "loop-margin")]
 impl Medium {
     /// The loop-margin stimulus (kernel sec 2.7): the triangle summed into
     /// the velocity loop's reference, inside the speed ceiling that bounds

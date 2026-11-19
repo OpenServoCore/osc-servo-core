@@ -90,10 +90,12 @@ impl Command {
     /// The clamp on the undervolt-floored vbus: the same floor `VbusEst`
     /// applies to the reciprocal, so (clamp, recip) stay the contract pair
     /// even before the first seed. Runs at the first tick and at every RAIL
-    /// phase, which is where a `duty_max_q15` write reaches it.
-    pub fn prepare_rail(&mut self, cfg: &KernelConfig) {
+    /// phase, which is where a `duty_max_q15` write reaches it. Returns the
+    /// floored vbus, the window term's rail (`Fast::prepare_window`).
+    pub fn prepare_rail(&mut self, cfg: &KernelConfig) -> u16 {
         let vbus_eff = self.vbus_counts.max(cfg.thermal.v_undervolt_counts);
         self.rail = RailClamp::new(cfg.loop_current.duty_max_q15, vbus_eff);
+        vbus_eff
     }
 }
 
@@ -102,6 +104,7 @@ impl Command {
 #[derive(Copy, Clone)]
 pub struct Measured {
     pub i_meas: Option<i32>,
+    pub(in crate::kernel) sel: window::WindowSel,
 }
 
 /// The measured window's command and held current as the write found them:
@@ -146,6 +149,10 @@ pub struct Fast {
     /// a change, 0 once settled).
     bridge: Bridge,
     settle: u8,
+    /// The way the last drive pushed while the winding may still carry its
+    /// current: 1 forward, 2 reverse, 0 none, from boot and once a state
+    /// without drive has settled.
+    way: u8,
     /// Last window-valid measurement, 0 from the first tick nothing drives:
     /// the current the observer, the limits and the tick block's
     /// `i_tick_counts` read. A window under the floor holds it under
@@ -167,6 +174,16 @@ pub struct Fast {
     #[cfg(not(feature = "experiment"))]
     dropped: bool,
     seen: Seen,
+    /// The last write missed its load point (`Motor::late`): the window it
+    /// drives holds two commands, so its current is no reading.
+    pub(in crate::kernel) late: bool,
+    /// The window term every reading sheds (`window::WindowTerm`), on the
+    /// rail the last RAIL phase read; zero on the experiment image, which
+    /// keeps the raw reading. Its carry advances on each reading alone and
+    /// holds across a take, a rail and a drive change: it is under a count
+    /// of the magnitude, taken ahead of the sign.
+    #[cfg(not(feature = "experiment"))]
+    pub(in crate::kernel) win: window::WindowTerm,
 }
 
 impl Fast {
@@ -189,6 +206,7 @@ impl Fast {
             ticks: 0,
             bridge: Bridge::Asleep,
             settle: ZERO_SETTLE_TICKS,
+            way: 0,
             i_meas_last: 0,
             vdiff_last: 0,
             #[cfg(not(feature = "experiment"))]
@@ -202,6 +220,9 @@ impl Fast {
                 settle: ZERO_SETTLE_TICKS,
                 i_meas_last: 0,
             },
+            late: false,
+            #[cfg(not(feature = "experiment"))]
+            win: window::WindowTerm::default(),
         }
     }
 
@@ -228,6 +249,13 @@ impl Fast {
         let v = crate::math::q_mul(self.duty_q15 as i32, cmd.vbus_counts as i32, 15);
         self.cur.seed(v.max(-lim).min(lim));
         self.dropped = self.ticks.wrapping_sub(1) < self.dropped_max_ticks;
+    }
+
+    /// The window term on the take's conductance (`KernelConfig::g_arr`)
+    /// and the rail `Command::prepare_rail` floored, beside it.
+    #[cfg(not(feature = "experiment"))]
+    pub fn prepare_window(&mut self, g_arr: u32, vbus_eff: u16) {
+        self.win.set_rail(g_arr, vbus_eff, self.pwm_arr);
     }
 
     #[cfg(not(feature = "experiment"))]
@@ -299,8 +327,9 @@ impl Fast {
     }
 
     /// The current side of one tick's measurement against the window the
-    /// PREVIOUS tick's command drove, and the overcurrent trip: all the
-    /// motor write waits on. This frame's scan sampled the period that
+    /// PREVIOUS tick's command drove, the winding's current with the window
+    /// term off (kernel sec 2.2), and the overcurrent trip: all the motor
+    /// write waits on. This frame's scan sampled the period that
     /// command drove, so terminal and sign attribution stay correct across
     /// sign flips (bang-bang bench test pins this).
     pub fn measure(
@@ -312,32 +341,58 @@ impl Fast {
         let frame = shared.frame();
         let ticks = self.ticks as u32;
         let fwd = self.duty_q15 >= 0;
-        let sel = window::select(ticks, cfg.i_window_min_ticks, cfg.v_floor_ticks);
+        // The first window a drive reverses into pushes against the last
+        // drive's current, which the winding still carries, and the
+        // return-path shunt reads a current against the drive as about
+        // zero: no reading for any consumer, as under the floor. A brake
+        // carries that current on L/R, a coast or off drains it into the
+        // rail, both within the zero's settle; past it the next drive is
+        // a first one.
+        let way = 2 - fwd as u8;
+        let reversed = ticks != 0 && (self.way | way) == 3;
+        if ticks != 0 {
+            self.way = way;
+        } else if self.settle == 0 && self.bridge != Bridge::Drive {
+            self.way = 0;
+        }
+        let mut sel = window::select(
+            if reversed { 0 } else { ticks },
+            cfg.i_window_min_ticks,
+            cfg.v_floor_ticks,
+        );
+        sel.i_valid &= !self.late;
         // gated here, not only inside: a window under the floor skips the
         // zero's rounding and the settle-gain band lookup on the tick path
-        let i_meas = if sel.i_valid {
+        let along = if sel.i_valid {
             window::i_from_frame(
                 shared,
                 frame,
                 sel,
-                fwd,
                 self.bias.counts(),
                 self.i_settle_gain.q15_at(ticks),
             )
         } else {
             None
         };
+        // the trip guards the bridge and the shunt, which carry the window
+        // term: it reads the terminal current
+        let oc_over = along.map(|i| i.unsigned_abs() > cfg.limits.oc_trip_counts as u32);
+        let i_meas = along.map(|i| {
+            #[cfg(not(feature = "experiment"))]
+            let i = i - self.win.take(ticks);
+            if fwd { i } else { -i }
+        });
         if let Some(i) = i_meas {
-            // 12-bit shunt codes under a settle gain < 2.0: |i| <= 8190
+            // 12-bit shunt codes under a settle gain < 2.0, less a term
+            // of at most `window::WINDOW_V_MAX`: |i| <= 16381
             self.i_meas_last = i as i16;
         }
-        let oc_over = i_meas.map(|i| i.unsigned_abs() > cfg.limits.oc_trip_counts as u32);
         if self.oc.sample(oc_over, cfg.limits.oc_trip_ticks) {
             faults.raise(faults::BIT_OVER_CURRENT, faults::CODE_OVER_CURRENT);
         }
         self.seen.duty_q15 = self.duty_q15;
         self.seen.i_meas_last = self.i_meas_last;
-        Measured { i_meas }
+        Measured { i_meas, sel }
     }
 
     /// The voltage side of the measurement, after the write: the terminal
@@ -353,7 +408,7 @@ impl Fast {
         let frame = shared.frame();
         let seen = self.seen;
         let ticks = seen.ticks as u32;
-        let sel = window::select(ticks, cfg.i_window_min_ticks, cfg.v_floor_ticks);
+        let sel = m.sel;
         // the taps read physical va - vb; a reversed motor makes that the
         // negative of the logical drive direction every consumer expects.
         // neg is 0 or -1: (v ^ neg) - neg negates without a branch
@@ -576,6 +631,18 @@ impl Fast {
         self.seen.ticks = self.ticks;
         self.seen.bridge = self.bridge;
         self.seen.settle = self.settle;
+        self.follow(out);
+    }
+
+    /// The drive written off outside the tick's own write: the measured
+    /// window's state stays as the tick's write kept it.
+    pub fn book_off(&mut self) {
+        self.duty_q15 = 0;
+        self.follow(MotorCmd::Disabled);
+    }
+
+    #[inline(always)]
+    fn follow(&mut self, out: MotorCmd) {
         let bridge = match out {
             MotorCmd::Disabled => Bridge::Asleep,
             MotorCmd::Brake => Bridge::Brake,

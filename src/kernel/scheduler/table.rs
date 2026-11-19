@@ -72,7 +72,13 @@ pub const fn health_close_lands(phase: usize) -> bool {
 
 impl Medium {
     /// Phase `k` of the medium chain (`phase`), on this tick's sample;
-    /// whether a SLOW stage ran.
+    /// whether a SLOW stage ran. Out of line: inlined, the phases sit
+    /// between the fast half and its cold arms and carry every one of
+    /// those branches out of reach (v006-performance sec 3). `streaming`: a
+    /// TEL burst streams this tick, which holds the dead-man at CONTROL.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[rustc_align(4)]
     pub fn step(
         &mut self,
         k: u8,
@@ -81,22 +87,32 @@ impl Medium {
         faults: &mut FaultLatch,
         fast: &mut Fast,
         cmd: &mut Command,
+        #[cfg(not(feature = "experiment"))] streaming: bool,
     ) -> bool {
         match k {
             #[cfg(not(feature = "experiment"))]
-            phase::CONTROL => self.control(shared.frame().pos(), cfg, shared, faults, fast, cmd),
+            phase::CONTROL => self.control(
+                shared.frame().pos(),
+                cfg,
+                shared,
+                faults,
+                fast,
+                cmd,
+                streaming,
+            ),
             #[cfg(feature = "experiment")]
             phase::CONTROL => self.control(cfg, shared, faults, fast, cmd),
             #[cfg(not(feature = "experiment"))]
             phase::OBSERVER => self.observe(shared.frame().pos(), cfg, shared, fast),
+            // `Kernel::on_tick` takes this phase straight, not through here
             #[cfg(not(feature = "experiment"))]
-            phase::TRAJECTORY => self.trajectory(cfg, faults, cmd),
+            phase::TRAJECTORY => return self.trajectory(cfg, faults, cmd),
             #[cfg(not(feature = "experiment"))]
             phase::LIMITS => self.limit(cfg, shared, faults, fast),
             #[cfg(not(feature = "experiment"))]
             phase::VELOCITY => self.velocity(cfg, cmd),
             #[cfg(not(feature = "experiment"))]
-            phase::RAIL => self.rail(shared, cfg, faults, cmd),
+            phase::RAIL => self.rail(shared, cfg, faults, fast, cmd),
             #[cfg(not(feature = "experiment"))]
             phase::SLOW => {
                 return self.slow(shared.frame().ntc_raw(), cfg, shared, faults, fast, cmd);

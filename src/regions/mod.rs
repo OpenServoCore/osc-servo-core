@@ -395,18 +395,19 @@ mod tests {
         assert_eq!(motor::KE_VPC_Q, 0x08A);
         assert_eq!(motor::R_BRUSH_Q12, 0x08C);
         assert_eq!(motor::BRUSH_CPS, 0x08E);
-        assert_eq!(thermal::TH_RISE_Q016, 0x090);
-        assert_eq!(thermal::NTC_K2_Q24, 0x09A);
-        assert_eq!(motor_ext::KE_UVS_PER_RAD, 0x09C);
-        assert_eq!(pot::RAW_MIN, 0x0A0);
-        assert_eq!(kinematics::GEAR_RATIO_CENTI, 0x0A8);
-        assert_eq!(stamp::PLANT_STAMP, 0x0AA);
-        assert_eq!(sense::SHUNT_R_MOHM, 0x0AC);
-        assert_eq!(sense_ext::RAIL_DROP_MV, 0x0C8);
-        assert_eq!(sense_ext::VMOTOR_BIAS_TOP_OHM, 0x0CA);
-        assert_eq!(sense_ext::VMOTOR_BIAS_BOT_OHM, 0x0CC);
-        assert_eq!(pwm::PWM_PERIOD_TICKS, 0x0CE);
-        assert_eq!(gear::GEAR_CLASS, 0x0D0);
+        assert_eq!(motor::G_WINDOW_Q016, 0x090);
+        assert_eq!(thermal::TH_RISE_Q016, 0x094);
+        assert_eq!(thermal::NTC_K2_Q24, 0x09E);
+        assert_eq!(motor_ext::KE_UVS_PER_RAD, 0x0A0);
+        assert_eq!(pot::RAW_MIN, 0x0A4);
+        assert_eq!(kinematics::GEAR_RATIO_CENTI, 0x0AC);
+        assert_eq!(stamp::PLANT_STAMP, 0x0AE);
+        assert_eq!(sense::SHUNT_R_MOHM, 0x0B0);
+        assert_eq!(sense_ext::RAIL_DROP_MV, 0x0CC);
+        assert_eq!(sense_ext::VMOTOR_BIAS_TOP_OHM, 0x0CE);
+        assert_eq!(sense_ext::VMOTOR_BIAS_BOT_OHM, 0x0D0);
+        assert_eq!(pwm::PWM_PERIOD_TICKS, 0x0D2);
+        assert_eq!(gear::GEAR_CLASS, 0x0D4);
         let f = ControlTable::FIELDS;
         let rw = |lo: u16, hi: u16| {
             f.iter()
@@ -425,11 +426,11 @@ mod tests {
     fn calib_adc_appends_after_gear() {
         use super::calib::addr::{adc, gear};
         use crate::adc::ADC_WIDE_SLOTS;
-        assert_eq!(gear::GEAR_CLASS, 0x0D0);
-        assert_eq!(adc::ADC_WIDE_MID_Q4, 0x0D1);
+        assert_eq!(gear::GEAR_CLASS, 0x0D4);
+        assert_eq!(adc::ADC_WIDE_MID_Q4, 0x0D5);
         let f = ControlTable::FIELDS;
         let w = f.iter().find(|d| d.name == "adc_wide_mid_q4").unwrap();
-        assert_eq!(w.addr, 0x0D1);
+        assert_eq!(w.addr, 0x0D5);
         assert_eq!(w.width, ADC_WIDE_SLOTS as u16);
         assert_eq!(w.kind, FieldKind::Bytes);
         assert!(w.writable);
@@ -574,17 +575,23 @@ mod tests {
         assert_eq!(limits::WINDOW_FLOOR_Q15, 0x27E);
         assert_eq!(super::TELEMETRY_EXT_BASE_ADDR, 0x3C0);
         assert_eq!(health::TICK_LOAD_MEAN_Q15, 0x3C0);
-        assert_eq!(health::STACK_FREE_MIN, 0x3C8);
-        assert_eq!(limits_ext::WINDOW_V_FLOOR_Q15, 0x3CA);
-        assert_eq!([therm::T_NTC_CC, therm::THERM_FLAGS], [0x3CC, 0x3CE]);
-        assert_eq!(inject::OMEGA_REF_CPS, 0x3D0);
+        assert_eq!(health::WRITE_LATE_COUNT, 0x3C8);
+        assert_eq!(health::STACK_FREE_MIN, 0x3CA);
+        assert_eq!(limits_ext::WINDOW_V_FLOOR_Q15, 0x3CC);
+        assert_eq!([therm::T_NTC_CC, therm::THERM_FLAGS], [0x3D0, 0x3D2]);
+        assert_eq!(inject::OMEGA_REF_CPS, 0x3D4);
         assert_eq!(
             core::mem::size_of::<super::TelemetryRegs>(),
             super::TELEMETRY_REGION_SIZE as usize
         );
         let f = ControlTable::FIELDS;
         let by = |n: &str| f.iter().find(|d| d.name == n).unwrap();
-        for name in ["tick_over_count", "tick_lost_count", "tel_drop_count"] {
+        for name in [
+            "tick_over_count",
+            "tick_lost_count",
+            "tel_drop_count",
+            "write_late_count",
+        ] {
             assert!(by(name).writable, "{name} is host-clearable");
         }
         for name in [
