@@ -45,7 +45,7 @@ pub use telemetry::{
 };
 pub use telemetry_ext::TelemetryExtRegs;
 
-use crate::regions::config::{ConfigDefaults, CurrentDefaults};
+use crate::regions::config::{ConfigDefaults, ProtectionSeed};
 use control_table::{RegionStorage, Table};
 use osc_protocol::table;
 
@@ -79,19 +79,10 @@ pub struct ControlTable {
 }
 
 impl ControlTableCell {
-    /// Soft limits init to physical limits per control-table doc.
-    /// Caller must be sole writer (install-time, pre-IRQ).
-    /// `v_undervolt_counts` is `config::DEFAULT_V_UNDERVOLT_MV` through the
-    /// board's terminal divider (`config::vmotor_counts`), `rail_fold_q8`
-    /// `config::DEFAULT_RAIL_SOURCE_MOHM` through both chains
-    /// (`config::rail_fold_q8`).
-    pub fn seed_config_defaults(
-        &self,
-        defaults: &ConfigDefaults,
-        current: &CurrentDefaults,
-        v_undervolt_counts: u16,
-        rail_fold_q8: u16,
-    ) {
+    /// The soft limits stay 0 / 0, off. `protection` is the board's
+    /// `config::ProtectionDefaults` through its chains. Caller must be sole
+    /// writer (install-time, pre-IRQ).
+    pub fn seed_config_defaults(&self, defaults: &ConfigDefaults, protection: &ProtectionSeed) {
         crate::log::debug!(
             "seed CONFIG: phys=[{}, {}] counts  id={}  baud_idx={}",
             defaults.pos_min_phys_counts,
@@ -104,8 +95,6 @@ impl ControlTableCell {
             let cfg = &mut t.config;
             cfg.pos_phys.pos_min_phys_counts = defaults.pos_min_phys_counts;
             cfg.pos_phys.pos_max_phys_counts = defaults.pos_max_phys_counts;
-            cfg.pos_soft.pos_min_soft_counts = defaults.pos_min_phys_counts;
-            cfg.pos_soft.pos_max_soft_counts = defaults.pos_max_phys_counts;
             cfg.common.id = defaults.id;
             cfg.common.baud_rate_idx = defaults.baud.as_idx();
             cfg.common.response_deadline_us = defaults.response_deadline_us;
@@ -120,22 +109,23 @@ impl ControlTableCell {
             cfg.fusion.l1_q016 = config::DEFAULT_L1_Q016;
             cfg.fusion.l2_q88 = config::DEFAULT_L2_Q88;
             cfg.fusion.l3_q88 = config::DEFAULT_L3_Q88;
-            cfg.limits.drive_polarity = config::DEFAULT_DRIVE_POLARITY;
+            let p = protection;
+            cfg.limits.drive_polarity = p.drive_polarity;
             cfg.limits.stall_omega_max_cps = config::DEFAULT_STALL_OMEGA_MAX_CPS;
             cfg.limits.stall_time_ticks = config::DEFAULT_STALL_TIME_TICKS;
-            cfg.limits.i_cont_counts = current.i_cont_counts;
-            cfg.limits.stall_release_counts = current.stall_release_counts;
+            cfg.limits.i_cont_counts = p.i_cont_counts;
+            cfg.limits.stall_release_counts = p.stall_release_counts;
             cfg.limits.stall_tau_trip_counts = config::STALL_TAU_TRIP_OFF;
-            cfg.limits.oc_trip_counts = current.oc_trip_counts;
-            cfg.limits.oc_trip_ticks = config::DEFAULT_OC_TRIP_TICKS;
-            cfg.limits.thermal_tau_s = config::DEFAULT_THERMAL_TAU_S;
-            cfg.thermal.cutoff_cc = config::DEFAULT_CUTOFF_CC;
-            cfg.thermal.v_undervolt_counts = v_undervolt_counts;
+            cfg.limits.oc_trip_counts = p.oc_trip_counts;
+            cfg.limits.oc_trip_ticks = p.oc_trip_ticks;
+            cfg.limits.thermal_tau_s = p.thermal_tau_s;
+            cfg.thermal.cutoff_cc = p.cutoff_cc;
+            cfg.thermal.v_undervolt_counts = p.v_undervolt_counts;
             cfg.fault_cfg.pos_error_counts = config::DEFAULT_POS_ERROR_COUNTS;
             cfg.fault_cfg.pos_error_time_ticks = config::DEFAULT_POS_ERROR_TIME_TICKS;
             cfg.fault_cfg.sensor_delta_max = config::DEFAULT_SENSOR_DELTA_MAX;
             cfg.fault_cfg.sensor_bad_count = config::DEFAULT_SENSOR_BAD_COUNT;
-            cfg.fault_cfg.rail_fold_q8 = rail_fold_q8;
+            cfg.fault_cfg.rail_fold_q8 = p.rail_fold_q8;
         });
     }
 
@@ -188,6 +178,15 @@ impl ControlTableCell {
         crate::log::debug!("seed vmotor bias: {} counts", counts);
         // SAFETY: install-time, pre-IRQ, sole writer.
         self.with_mut(|t| t.telemetry.refs.vmotor_bias_counts = counts);
+    }
+
+    /// Stamp the boot reading of the chip's 1.2 V reference, in raw ADC
+    /// counts; 0 = no reading.
+    /// Caller must be sole writer (install-time, pre-IRQ).
+    pub fn seed_vref(&self, counts: u16) {
+        crate::log::debug!("seed vref: {} counts", counts);
+        // SAFETY: install-time, pre-IRQ, sole writer.
+        self.with_mut(|t| t.telemetry.refs.vref_raw = counts);
     }
 }
 
@@ -444,6 +443,41 @@ mod tests {
         );
     }
 
+    /// The position reading's current terms close the fusion block, ahead
+    /// of the fault thresholds, which run to the region's end; both export
+    /// their bound and stay outside the plant stamp, as tuning parameters.
+    #[test]
+    fn config_current_terms_close_the_fusion_block() {
+        use super::config::addr::{fault_cfg, fusion};
+        use super::config::{ConfigRegs, POT_COUNTS_PER_A_MAX};
+        assert_eq!(fusion::L3_Q88, 0x06E);
+        assert_eq!(
+            [
+                fusion::POT_STEADY_COUNTS_PER_A,
+                fusion::POT_FAST_COUNTS_PER_A
+            ],
+            [0x070, 0x072]
+        );
+        assert_eq!(fault_cfg::POS_ERROR_TIME_TICKS, 0x074);
+        assert_eq!(fault_cfg::RAIL_FOLD_Q8 + 2, super::CALIB_BASE_ADDR);
+        assert_eq!(
+            core::mem::size_of::<ConfigRegs>(),
+            super::CONFIG_REGION_SIZE as usize
+        );
+        let f = ControlTable::FIELDS;
+        for name in ["pot_steady_counts_per_a", "pot_fast_counts_per_a"] {
+            let d = f.iter().find(|d| d.name == name).unwrap();
+            assert!(d.writable, "{name}");
+            assert_eq!(d.kind, FieldKind::UInt, "{name}");
+            assert_eq!(
+                (d.min, d.max),
+                (None, Some(POT_COUNTS_PER_A_MAX as i32)),
+                "{name}"
+            );
+            assert!(!crate::stamp::COVERED_NAMES.contains(&name), "{name}");
+        }
+    }
+
     /// The burst block is an ABI pin: it stays put behind the two reserved
     /// bytes `boot_mode` left, two-byte aligned without repr(C) inserting
     /// invisible padding.
@@ -542,12 +576,12 @@ mod tests {
         use super::telemetry::addr::{estimates, limits, refs, tick};
         use super::telemetry_ext::addr::{health, inject, limits_ext, therm};
         assert_eq!(
-            [tick::POS, tick::VREF_RAW, tick::VBUS_RAW, tick::NTC_RAW],
-            [0x224 + 20, 0x23A, 0x23C, 0x23E]
+            [tick::POS, tick::VBUS_RAW, tick::NTC_RAW],
+            [0x224 + 18, 0x238, 0x23A]
         );
         assert_eq!(
             [tick::CURRENT_RAW, tick::VMOTOR_A, tick::VMOTOR_B],
-            [0x240, 0x242, 0x244]
+            [0x23C, 0x23E, 0x240]
         );
         assert_eq!(
             [
@@ -556,7 +590,7 @@ mod tests {
                 tick::I_TICK_COUNTS,
                 tick::VDIFF_COUNTS
             ],
-            [0x246, 0x248, 0x24A, 0x24C]
+            [0x242, 0x244, 0x246, 0x248]
         );
         assert_eq!(
             [
@@ -564,13 +598,14 @@ mod tests {
                 tick::VMOTOR_B_TROUGH,
                 tick::TICK_FLAGS
             ],
-            [0x24E, 0x250, 0x252]
+            [0x24A, 0x24C, 0x24E]
         );
-        assert_eq!(tick::SAMPLE_TICK, 0x254);
+        assert_eq!(tick::SAMPLE_TICK, 0x250);
         assert_eq!(estimates::THETA_HAT_Q16, 0x258);
         assert_eq!(estimates::R_HAT_Q12, 0x26A);
         assert_eq!(refs::CURRENT_BIAS_COUNTS, 0x26C);
         assert_eq!(refs::ENC_B, 0x272);
+        assert_eq!(refs::VREF_RAW, 0x274);
         assert_eq!(limits::LIMIT_FLAGS, 0x27C);
         assert_eq!(limits::WINDOW_FLOOR_Q15, 0x27E);
         assert_eq!(super::TELEMETRY_EXT_BASE_ADDR, 0x3C0);

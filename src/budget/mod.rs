@@ -30,7 +30,7 @@ mod tests;
 
 use osc_protocol::wire::LAW_BREAK_BIT_TIMES;
 
-use crate::kernel::{DECIM_MED, TICK_HZ, phase};
+use crate::kernel::{DECIM_MED, TICK_HZ, burst_starts, lane_holds, phase};
 
 /// The clock every budget counts: the chip's HCLK (the chip asserts it).
 pub const CLOCK_HZ: u32 = 48_000_000;
@@ -102,8 +102,9 @@ pub const EVENT_REGIMES: usize = Regime::EVENT_ROWS.len();
 /// wait for the crest scan and every phase's stages, RAIL's window term on
 /// the rail among them. The Closed and OpenLoop rows carry
 /// [`WINDOW_CARRY`] on top, every row [`DEADMAN`], phase TRAJECTORY
-/// [`PARK_GATE`] and phases TRAJECTORY and VELOCITY [`HELD`], which the
-/// measurement predates.
+/// [`PARK_GATE`] and [`THROWN_HOLD`], phases TRAJECTORY and VELOCITY
+/// [`HELD`], phases OBSERVER and VELOCITY [`POT_CURRENT`] and phase
+/// OBSERVER [`VISCOUS_PREDICT`], which the measurement predates.
 /// Phase SLOW off its due period is a plain tick; the due body is
 /// [`SLOW_DUE`].
 pub const KERNEL: [[u32; PHASES]; REGIMES] = with_e_cells([
@@ -117,8 +118,9 @@ pub const KERNEL: [[u32; PHASES]; REGIMES] = with_e_cells([
 /// M: per phase the largest window mean over the same windows and ticks,
 /// judged over [`MEAN_MIN_BODIES`], with the rule's margin, at most the
 /// maximum's row (Open phase 5, OpenLoop phases 0, 3, 5 and 7: the bodies
-/// barely vary); with [`WINDOW_CARRY`], [`DEADMAN`], [`PARK_GATE`] and
-/// [`HELD`], as the maximum's.
+/// barely vary); with [`WINDOW_CARRY`], [`DEADMAN`], [`PARK_GATE`],
+/// [`THROWN_HOLD`], [`HELD`], [`POT_CURRENT`] and [`VISCOUS_PREDICT`], as
+/// the maximum's.
 pub const KERNEL_MEAN: [[u32; PHASES]; REGIMES] = with_e_cells([
     [931, 1171, 1039, 1224, 821, 1239, 790, 957, 771, 834],
     [1364, 1619, 1593, 1628, 1556, 1650, 1197, 1348, 1179, 1437],
@@ -174,6 +176,61 @@ pub const PARK_GATE: u32 = 25;
 /// rounded up. The bench must refill the rows.
 pub const HELD: [u32; PHASES] = held_cells();
 
+/// E, on phase TRAJECTORY of every regime, maximum and mean: the thrown
+/// hold (`position::Thrown`), against the image without it. Priced on the
+/// executed path of the release image with the fetch model ([`REFRESH`]),
+/// from the phase's entry to its return. On a profile resting on its goal
+/// the rest on the raw sample, the loss test, the load test and the
+/// count's gate run every period, the estimate and the friction level
+/// spilled across the hold's own gate: parked 507 HCLK against 364.75,
+/// held 537.5 against 403.25, driven in the zone 553.5 against 403.25, a
+/// loaded hold past three losses as held. The period the rule parks
+/// 564.25, its park kept 545 and lost 586, each against the driven 403.25.
+/// The landing period takes the spills and the clear, not the rule, 722.5
+/// against 650.25 driven, 684 against 613.75 parked: still the dearest
+/// path, by 72.25. Every regime, as [`PARK_GATE`]. The driven rest's
+/// 150.25 plus 10%, rounded up; it bounds the maximum's 72.25 too. The
+/// bench must refill the rows.
+pub const THROWN_HOLD: u32 = 166;
+
+/// E, on phase OBSERVER of every regime, maximum and mean: the friction
+/// line's viscous part in the observer's predict (`FusionObs::step`),
+/// against the image without it. Priced on the executed path of the
+/// release image with the fetch model ([`REFRESH`]): the word loaded, one
+/// load; its multiply on the speed's whole c/s; the two shifts and the add
+/// to the disturbance, three ALU; 19.25 HCLK, straight line, on every path
+/// through the predict. Every regime: the observer runs with torque off.
+/// Plus 10%, rounded up. The bench must refill the rows.
+pub const VISCOUS_PREDICT: u32 = 22;
+
+/// E, on phases OBSERVER and VELOCITY of every regime, maximum and mean:
+/// the position reading's current terms (`estimator::pot_current`),
+/// against the image without them. Priced on the executed path of the
+/// release image with the fetch model ([`REFRESH`]), each cell plus 10%,
+/// rounded up; the same paths with both terms at 0. Every regime: both
+/// phases run with torque off. To be probed on silicon: the bench must
+/// refill the rows.
+pub const POT_CURRENT: [u32; PHASES] = pot_current_cells();
+
+/// OBSERVER's cell: the stored term loaded, one load; the sample's mask,
+/// the add, the bound's low half and the floor's three ALU, six; and the
+/// ceiling's taken transfer, 21.25 HCLK.
+pub const POT_TERM: u32 = 24;
+
+/// VELOCITY's cell, on the tail every path of the phase joins: both
+/// averages and both gains loaded, four loads (the reference is in a
+/// register); the averages and the term stored, three; the averages'
+/// steps, the lead and the sum, nine ALU; two widening multiplies (high
+/// word only), 60.75 HCLK, straight line.
+pub const POT_AVERAGES: u32 = 67;
+
+const fn pot_current_cells() -> [u32; PHASES] {
+    let mut cells = [0; PHASES];
+    cells[phase::OBSERVER as usize] = POT_TERM;
+    cells[phase::VELOCITY as usize] = POT_AVERAGES;
+    cells
+}
+
 const fn held_cells() -> [u32; PHASES] {
     let mut cells = [0; PHASES];
     cells[phase::TRAJECTORY as usize] = 3;
@@ -195,10 +252,11 @@ const fn with_e_cells(mut rows: [[u32; PHASES]; REGIMES]) -> [[u32; PHASES]; REG
     }
     let mut r = 0;
     while r < REGIMES {
-        rows[r][phase::TRAJECTORY as usize] += PARK_GATE;
+        rows[r][phase::TRAJECTORY as usize] += PARK_GATE + THROWN_HOLD;
+        rows[r][phase::OBSERVER as usize] += VISCOUS_PREDICT;
         let mut p = 0;
         while p < PHASES {
-            rows[r][p] += HELD[p];
+            rows[r][p] += HELD[p] + POT_CURRENT[p];
             p += 1;
         }
         r += 1;
@@ -213,11 +271,12 @@ pub const MEAN_MIN_BODIES: u32 = 100;
 /// per period, at phase SPARE_A: the input span's word copy, the belt and
 /// the `UNSET` bit, the two speeds' and the cap's resolution, the current
 /// loop's resistance, the brush term's size and fade, the winding
-/// estimate's config, the continuous rating and its leak, the winding
+/// estimate's config, the current terms' gains, the continuous rating and
+/// its leak, the winding
 /// resistance on the new `r_q12`
 /// (`Medium::r_hat`) and the terminal floor's store. It carries no TEL
-/// row: a burst starts neither on SPARE_A nor while a take is pending, and
-/// the host is silent through one. E, an upper bound: the take's longest
+/// row: a burst starts only on CONTROL or SPEED and never while a take is
+/// pending, and the host is silent through one. E, an upper bound: the take's longest
 /// path on matched release disassembly is under 781 HCLK, including the
 /// rating, its two log calls, the resistance's 115.25, the speeds' 34 (22
 /// more instructions, two halfword stores where the span copy stored their
@@ -227,10 +286,13 @@ pub const MEAN_MIN_BODIES: u32 = 100;
 /// ALU, one taken transfer fewer). The window term's fence and
 /// conductance add at most 54.75 over it (the take's net on matched
 /// release disassembly: seven loads and stores, two multiplies, six ALU,
-/// no credit for three fewer transfers), so the path is under 836, the row.
+/// no credit for three fewer transfers), so the path is under 836. The
+/// position reading's current terms' gains (`PotGains::new`) add 49.75
+/// (two stores and a load, two multiplies, four ALU, the two bounds'
+/// taken transfers), 55 with 10%, to be probed on silicon: the row is 891.
 /// The fetch model prices loads/stores at 3.25, ALU at 2, multiplies at
 /// 10, taken transfers at 6, and call plus return at 12 HCLK.
-pub const REFRESH: u32 = 836;
+pub const REFRESH: u32 = 891;
 
 /// Code layout on top of every kernel row, maximum and mean: one source
 /// compiles to tick bodies that differ by register allocation and block
@@ -277,10 +339,13 @@ pub const TEL_BANK: u32 = 43;
 /// with the LAST frame's resume cursor (270); TEL_PATCH, the CRC read, its
 /// odd fold and the 2 B store (240). TEL_HEAD: row 0 over a plain row, the
 /// out-of-line head: the frame header, the stamp and fault read from the
-/// tick block, the head and the start rule (133); a burst's first row 0
-/// also takes the arm from the mailbox (250).
+/// tick block, the head and the start rule (133). TEL_PICKUP: a burst's
+/// first row 0 over TEL_HEAD, the arm taken from the mailbox (250 priced
+/// for the whole row 0, 275 with 10%), only on the phases a burst starts
+/// on (`kernel::BURST_START`).
 pub const TEL_POLL: u32 = 99;
-pub const TEL_HEAD: u32 = 275;
+pub const TEL_HEAD: u32 = 147;
+pub const TEL_PICKUP: u32 = 128;
 pub const TEL_FEED: u32 = 255;
 pub const TEL_ARM: u32 = 198;
 pub const TEL_PATCH: u32 = 165;
@@ -291,14 +356,20 @@ const fn max(a: u32, b: u32) -> u32 {
 
 /// The most a TEL tick that banks nothing carries beyond its row: the poll
 /// and one lane step, or row 0's head on a tick the lane leaves be; a
-/// `held` tick (a SLOW stage) takes no step.
-pub const fn tel_lane(held: bool) -> u32 {
+/// `held` tick (a SLOW stage, `kernel::LANE_HELD`) takes no step, and only
+/// a tick a burst `starts` on carries the pickup.
+pub const fn tel_lane(held: bool, starts: bool) -> u32 {
     let step = if held {
         0
     } else {
         max(max(TEL_FEED, TEL_ARM), TEL_PATCH)
     };
-    TEL_POLL + max(TEL_HEAD, step)
+    let head = if starts {
+        TEL_HEAD + TEL_PICKUP
+    } else {
+        TEL_HEAD
+    };
+    TEL_POLL + max(head, step)
 }
 
 /// The lane's share of a TEL tick over a window, for the mean budgets: a
@@ -356,7 +427,7 @@ pub const ENTRY: u32 = 54;
 /// the tick waits for after its write; and the next trough and crest
 /// scans' first slot in the tick block.
 pub const WRITE_DEADLINE: u32 = 1144;
-pub const CREST_SCAN_DONE: u32 = 424;
+pub const CREST_SCAN_DONE: u32 = 316;
 pub const NEXT_TROUGH: u32 = 1200;
 pub const NEXT_CREST: u32 = 2456;
 
@@ -403,7 +474,7 @@ pub const STREAM_ENTRY: u32 = 46;
 /// path to the poll, priced as [`STREAM_ENTRY`] less 10%: a faulted Off
 /// tick's 257.5 HCLK, a Closed tick's endstop brake's 297.75; OpenLoop's
 /// shortest path passes the scan's end. Rounded up.
-pub const SCAN_WAIT: [u32; REGIMES] = [156, 120, 0];
+pub const SCAN_WAIT: [u32; REGIMES] = [48, 12, 0];
 
 /// A hold runs Closed this long after its goal moves, then parks. M: the
 /// longest Closed episode after a 600-count step, 2899 / 3396 ticks
@@ -585,12 +656,13 @@ pub const fn kernel_tick(regime: Regime, phase: usize, ev: Events) -> u32 {
     }
     if ev.tel {
         // The lane leaves a banking tick be (its gate is under the poll),
-        // and a stage tick, so the dearest TEL tick is the bank's or a lane
-        // step's, a stage tick's the bank's or a head's. A one-row batch's
+        // and a held tick, so the dearest TEL tick is the bank's or a lane
+        // step's, a held tick's the bank's or a head's. A one-row batch's
         // head and bank land on one tick: under a step's.
-        let held = ev.slow || ev.finish;
+        let p = phase % PHASES;
+        let held = ev.slow || ev.finish || lane_holds(p);
         let bank = if ev.bank { TEL_BANK + TEL_POLL } else { 0 };
-        t += TEL_ROW + max(tel_lane(held), bank);
+        t += TEL_ROW + max(tel_lane(held, burst_starts(p)), bank);
     }
     if ev.health {
         t += HEALTH_CLOSE;

@@ -59,6 +59,10 @@ pub struct KernelTiming {
     /// `bemf::BRUSH_DEV_MA` through the board's sense chain
     /// (`bemf::brush_dev_max`), within `bemf::brush_dev_max_fits`.
     pub brush_dev_max: i32,
+    /// Amps per current count, Q17, the position reading's current terms'
+    /// unit: the board's sense chain (`pot_current::amps_per_count_q17`),
+    /// within `pot_current::amps_fits`.
+    pub amps_per_count_q17: u32,
 }
 
 /// Runs in the ADC ISR on the injected group's end (PFIC HIGH, above the
@@ -132,7 +136,11 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
         self.config_seq = shared.config_seq();
         // the count load stays ahead of the field reads
         compiler_fence(Ordering::Acquire);
-        self.cfg.take(shared, self.timing.recip_arr_q24);
+        self.cfg.take(
+            shared,
+            self.timing.recip_arr_q24,
+            self.timing.amps_per_count_q17,
+        );
         #[cfg(not(feature = "experiment"))]
         self.medium.r_hat(&self.cfg, shared, &mut self.cmd);
         let p = shared.table.region_ptr();
@@ -242,10 +250,12 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
         }
         self.fast
             .measure_voltage(&meas, &self.cfg, &self.faults, shared);
-        // No burst starts on the take's phase, nor while a take is pending.
-        // Asked only at a start: a count read every tick costs every tick.
-        self.tel
-            .on_publish(|| phase == phase::SPARE_A || shared.config_seq() != self.config_seq);
+        // A burst starts on CONTROL or SPEED alone, never while a take is
+        // pending. Asked only at a start: a count read every tick costs
+        // every tick.
+        self.tel.on_publish(|| {
+            !table::burst_starts(phase as usize) || shared.config_seq() != self.config_seq
+        });
         // the experiment's dead-man counts bus silence by the medium period,
         // and a burst is the host silent by design: the TEL stream is in
         // hand here; the production half counts at CONTROL (`Medium::step`)
@@ -260,9 +270,9 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
         // TRAJECTORY, the longest phase, straight from here: one call, not
         // the step's frame and dispatch around a second
         #[cfg(not(feature = "experiment"))]
-        let staged = if phase == phase::TRAJECTORY {
+        let held = if phase == phase::TRAJECTORY {
             self.medium
-                .trajectory(&self.cfg, &self.faults, &mut self.cmd)
+                .trajectory(&self.cfg, &self.faults, &mut self.cmd, shared.frame().pos())
         } else {
             self.medium.step(
                 phase,
@@ -275,7 +285,7 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
             )
         };
         #[cfg(feature = "experiment")]
-        let staged = self.medium.step(
+        let held = self.medium.step(
             phase,
             &self.cfg,
             shared,
@@ -283,7 +293,7 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
             &mut self.fast,
             &mut self.cmd,
         );
-        if staged {
+        if held {
             self.tel.hold();
         }
         self.tel.on_tick_end();

@@ -445,6 +445,31 @@ fn a_brush_resistance_over_the_winding_is_refused() {
     assert_eq!((m.r_q12, m.r_brush_q12, m.brush_cps), (5000, 5000, 2540));
 }
 
+/// The position reading's current terms take their bound and refuse a
+/// value over it, leaving the stored one.
+#[test]
+fn the_current_terms_are_refused_over_their_bound() {
+    use crate::regions::config::POT_COUNTS_PER_A_MAX;
+    use crate::regions::config::addr::fusion::{POT_FAST_COUNTS_PER_A, POT_STEADY_COUNTS_PER_A};
+    let shared = Shared::new();
+    let mut staged = StagedWrites::new();
+    let mut go = |addr, data: &[u8]| go(&shared, &mut staged, write(addr, data, false), true);
+    for addr in [POT_STEADY_COUNTS_PER_A, POT_FAST_COUNTS_PER_A] {
+        for (x, want) in [
+            (POT_COUNTS_PER_A_MAX, ResultCode::Ok),
+            (POT_COUNTS_PER_A_MAX + 1, ResultCode::Validation),
+            (u16::MAX, ResultCode::Validation),
+        ] {
+            assert_eq!(go(addr, &x.to_le_bytes()).last().result, want, "{addr} {x}");
+        }
+    }
+    let f = shared.table.with(|t| t.config.fusion);
+    assert_eq!(
+        (f.pot_steady_counts_per_a, f.pot_fast_counts_per_a),
+        (POT_COUNTS_PER_A_MAX, POT_COUNTS_PER_A_MAX)
+    );
+}
+
 /// osc separates write from persistence (sec 9.4): config writes are never
 /// torque-gated -- only MGMT SAVE is.
 #[test]
@@ -1645,7 +1670,7 @@ fn config_commits_step_the_count_one_pair_per_frame() {
     use crate::regions::calib::addr::stamp::PLANT_STAMP;
     use crate::regions::calib::addr::thermal::NTC_K2_Q24;
     use crate::regions::config::addr::loop_current::DUTY_MAX_Q15;
-    use crate::regions::config::addr::pos_soft::POS_MIN_SOFT_COUNTS;
+    use crate::regions::config::addr::pos_phys::POS_MIN_PHYS_COUNTS;
     use crate::regions::control::addr::lifecycle::GOAL_DUTY;
     let shared = Shared::new();
     shared.table.with_mut(|t| {
@@ -1675,14 +1700,17 @@ fn config_commits_step_the_count_one_pair_per_frame() {
     assert_eq!(shared.config_seq(), 6);
     go(write(NTC_K2_Q24, &[0, 1], false));
     assert_eq!(shared.config_seq(), 8, "the last kernel input");
-    go(write(POS_MIN_SOFT_COUNTS, &[1, 0, 0, 0], false));
-    assert_eq!(shared.config_seq(), 10, "the first");
+    go(write(POS_MIN_PHYS_COUNTS, &[1, 0, 0, 0], false));
+    assert_eq!(
+        shared.config_seq(),
+        10,
+        "the first: the stops stand in for off soft limits"
+    );
 }
 
 #[test]
 fn a_common_block_write_leaves_the_kernel_configuration_alone() {
     use crate::regions::config::addr::common::{BAUD_RATE_IDX, ID, RESPONSE_DEADLINE_US};
-    use crate::regions::config::addr::pos_phys::POS_MAX_PHYS_COUNTS;
     let shared = shared_with_uid();
     let mut staged = StagedWrites::new();
     let mut pending = None;
@@ -1692,7 +1720,6 @@ fn a_common_block_write_leaves_the_kernel_configuration_alone() {
     go(write(ID, &[7], false));
     go(write(BAUD_RATE_IDX, &[1], false));
     go(write(RESPONSE_DEADLINE_US, &[100, 0], false));
-    go(write(POS_MAX_PHYS_COUNTS, &[100, 0, 0, 0], false));
     go(Request::Assign {
         uid: FrameBytes::from(&UID[..]),
         new_id: 42,
@@ -1703,7 +1730,7 @@ fn a_common_block_write_leaves_the_kernel_configuration_alone() {
             (c.common.baud_rate_idx, c.common.response_deadline_us),
             (1, 100)
         );
-        assert_eq!((c.common.id, c.pos_phys.pos_max_phys_counts), (42, 100));
+        assert_eq!(c.common.id, 42);
     });
     assert_eq!(shared.config_seq(), 0);
 }

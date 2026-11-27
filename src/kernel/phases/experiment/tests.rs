@@ -28,6 +28,7 @@ const TIMING: KernelTiming = KernelTiming {
     bridge_min_ticks: 0,
     i_settle_gain: window::SettleGain::UNITY,
     brush_dev_max: 0,
+    amps_per_count_q17: 0,
 };
 
 struct FakeSensors;
@@ -121,7 +122,6 @@ fn frame(pos: u16, current: u16) -> SensorFrame {
         vmotor_a_trough: 3000,
         vmotor_b: 40,
         vmotor_b_trough: 40,
-        vref_raw: 1489,
         vbus_raw: 1100,
         ntc_raw: 2048,
     }

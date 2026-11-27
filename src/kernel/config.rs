@@ -7,17 +7,18 @@
 
 use super::KernelTiming;
 use super::phases::loops::limits;
+use crate::estimator::pot_current::PotGains;
 use crate::estimator::{NtcCfg, ThermCfg, bemf, window};
 use crate::regions::calib::{CalibMotor, CalibThermal, addr as calib_addr};
 use crate::regions::config::{
     ConfigFaultCfg, ConfigFusion, ConfigLimits, ConfigLoopCurrent, ConfigLoopPosition,
-    ConfigLoopVelocity, ConfigPosSoft, ConfigThermal, addr as config_addr,
+    ConfigLoopVelocity, ConfigPosPhys, ConfigPosSoft, ConfigThermal, addr as config_addr,
 };
 use crate::{ControlTable, RegionStorageRaw, Shared};
 
-/// The kernel's inputs in the table: CONFIG from the soft limits on, CALIB
-/// up to its thermal block, one run across the region boundary.
-pub const SPAN_START: u16 = config_addr::pos_soft::POS_MIN_SOFT_COUNTS;
+/// The kernel's inputs in the table: CONFIG from the physical stops on,
+/// CALIB up to its thermal block, one run across the region boundary.
+pub const SPAN_START: u16 = config_addr::pos_phys::POS_MIN_PHYS_COUNTS;
 pub const SPAN_END: u16 = calib_addr::thermal::TH_RISE_Q016 + CalibThermal::CT_SIZE;
 const SPAN_WORDS: usize = (SPAN_END - SPAN_START) as usize / 4;
 
@@ -48,6 +49,9 @@ pub mod belt {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct KernelConfig {
+    pub pos_phys: ConfigPosPhys,
+    /// The travel the kernel holds to: the soft limits as stored, or the
+    /// physical stops while the pair is 0 / 0, off.
     pub pos_soft: ConfigPosSoft,
     pub loop_current: ConfigLoopCurrent,
     pub loop_velocity: ConfigLoopVelocity,
@@ -56,7 +60,6 @@ pub struct KernelConfig {
     pub thermal: ConfigThermal,
     pub fusion: ConfigFusion,
     pub fault_cfg: ConfigFaultCfg,
-    pub _rsvd_config_tail: [u8; 4],
     pub motor: CalibMotor,
     pub calib_thermal: CalibThermal,
     /// The physics belt: bit `mode as u8` set refuses that mode
@@ -95,6 +98,9 @@ pub struct KernelConfig {
     /// (`window::WindowTerm::conductance`), fenced by the winding; RAIL puts
     /// it on the rail.
     pub g_arr: u32,
+    /// The position reading's current terms' gains, k and the board's
+    /// amps per count folded (`PotGains::new`).
+    pub pot_gains: PotGains,
 }
 
 // The copy is a word copy of the table's bytes: every block sits at its
@@ -103,6 +109,7 @@ const _: () = {
     use core::mem::{offset_of, size_of};
     let s = SPAN_START as usize;
     assert!(s.is_multiple_of(4) && (SPAN_END as usize).is_multiple_of(4));
+    assert!(offset_of!(KernelConfig, pos_phys) + s == offset_of!(ControlTable, config.pos_phys));
     assert!(offset_of!(KernelConfig, pos_soft) + s == offset_of!(ControlTable, config.pos_soft));
     assert!(
         offset_of!(KernelConfig, loop_current) + s == offset_of!(ControlTable, config.loop_current)
@@ -119,10 +126,6 @@ const _: () = {
     assert!(offset_of!(KernelConfig, thermal) + s == offset_of!(ControlTable, config.thermal));
     assert!(offset_of!(KernelConfig, fusion) + s == offset_of!(ControlTable, config.fusion));
     assert!(offset_of!(KernelConfig, fault_cfg) + s == offset_of!(ControlTable, config.fault_cfg));
-    assert!(
-        offset_of!(KernelConfig, _rsvd_config_tail) + s
-            == offset_of!(ControlTable, config._rsvd_tail)
-    );
     assert!(offset_of!(KernelConfig, motor) + s == offset_of!(ControlTable, calib.motor));
     assert!(offset_of!(KernelConfig, calib_thermal) + s == offset_of!(ControlTable, calib.thermal));
     assert!(offset_of!(KernelConfig, calib_thermal) + size_of::<CalibThermal>() == 4 * SPAN_WORDS);
@@ -131,6 +134,7 @@ const _: () = {
 impl KernelConfig {
     pub fn new() -> Self {
         Self {
+            pos_phys: ConfigPosPhys::new(),
             pos_soft: ConfigPosSoft::new(),
             loop_current: ConfigLoopCurrent::new(),
             loop_velocity: ConfigLoopVelocity::new(),
@@ -139,7 +143,6 @@ impl KernelConfig {
             thermal: ConfigThermal::new(),
             fusion: ConfigFusion::new(),
             fault_cfg: ConfigFaultCfg::new(),
-            _rsvd_config_tail: [0; 4],
             motor: CalibMotor::new(),
             calib_thermal: CalibThermal::new(),
             belt: belt::KE_UNSET | belt::LIMITS_UNSET,
@@ -155,6 +158,7 @@ impl KernelConfig {
             brush_rc_q12: 0,
             brush_lo_cps: 0,
             g_arr: 0,
+            pot_gains: PotGains { steady: 0, fast: 0 },
         }
     }
 
@@ -178,10 +182,11 @@ impl KernelConfig {
         self.v_floor_q15 = v;
     }
 
-    /// The span as the table holds it, then the belt, the two speeds, the
-    /// cap, the brush term, the window term's conductance and the winding
-    /// estimate's config. The caller takes it only between commits.
-    pub(super) fn take(&mut self, shared: &Shared, recip_arr_q24: u32) {
+    /// The span as the table holds it, then the travel, the belt, the two
+    /// speeds, the cap, the brush term, the window term's conductance, the
+    /// position reading's current terms' gains and the winding estimate's
+    /// config. The caller takes it only between commits.
+    pub(super) fn take(&mut self, shared: &Shared, recip_arr_q24: u32, amps_q17: u32) {
         let src = shared
             .table
             .region_ptr()
@@ -195,6 +200,7 @@ impl KernelConfig {
             // volatile, as every kernel read of a transport-owned region.
             unsafe { dst.add(i).write(src.add(i).read_volatile()) };
         }
+        self.pos_soft = self.pos_soft.or_stops(&self.pos_phys);
         let lp = &mut self.loop_position;
         let lim = &mut self.limits;
         let ke_unset = self.motor.recip_ke_q == 0 || self.motor.ke_vpc_q == 0;
@@ -222,6 +228,9 @@ impl KernelConfig {
         self.brush_rc_q12 = bemf::brush_rc_q12(m.r_brush_q12, m.brush_cps, m.r_q12);
         self.brush_lo_cps = m.brush_cps as i32 - bemf::BRUSH_SPAN_CPS;
         self.g_arr = window::WindowTerm::conductance(m.g_window_q016, m.r_q12, recip_arr_q24);
+        let f = &self.fusion;
+        self.pot_gains =
+            PotGains::new(f.pot_steady_counts_per_a, f.pot_fast_counts_per_a, amps_q17);
         let th = &self.calib_thermal;
         // a body node needs both its words: a tau alone is a gain of 0, a
         // gain alone would ride a one-period leak

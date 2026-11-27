@@ -7,7 +7,7 @@ use super::phases::fast;
 use super::phases::loops::{self, duty_limit, faults, limits};
 use super::*;
 use crate::budget::Events;
-use crate::estimator::{FusionObs, OmegaBlend, bemf, bias, omega_blend, window};
+use crate::estimator::{FusionObs, OmegaBlend, bemf, bias, omega_blend, pot_current, window};
 use crate::math::q_mul;
 use crate::regions::config::{StallResponse, ms_ticks};
 use crate::regions::control::Mode;
@@ -35,6 +35,7 @@ const TIMING: KernelTiming = KernelTiming {
     i_settle_gain: window::SettleGain::UNITY,
     // the development board's sense chain
     brush_dev_max: bemf::brush_dev_max(60, 14_884, 3300),
+    amps_per_count_q17: pot_current::amps_per_count_q17(60, 14_884, 3300),
 };
 
 struct FakeSensors;
@@ -159,7 +160,6 @@ fn frame(pos: u16, current: u16) -> SensorFrame {
         vmotor_a_trough: 3000,
         vmotor_b: 40,
         vmotor_b_trough: 40,
-        vref_raw: 1489,
         vbus_raw: vbus_raw(3000),
         ntc_raw: 2048,
     }
@@ -4098,12 +4098,17 @@ fn the_loops_speed_is_the_observers_plus_the_boxcars_fast_part() {
     assert_eq!(cleared(&k), (0, 0), "the enable edge");
 }
 
-/// The park clears the blend with the velocity loop's integrator. A
-/// position step on the plant forms a standing part on the way; from the
-/// first parked VELOCITY on, every parked period leaves it and the lead at
-/// zero, so the loop that leaves the park starts on the observer alone.
+/// A park keeps the standing part and empties the lead. The standing part
+/// is the boxcar's level over the observer, which the motor carries from
+/// one push to the next; cleared at every park it never forms in slow
+/// following, and each push hands the loop the boxcar's whole level as
+/// speed. A position step on the plant forms a standing part on the way.
+/// From the first parked VELOCITY on it stays what it was there, bit for
+/// bit, and what the park is for holds as before: the lead, the current
+/// reference and the velocity integral are zero every parked period, so
+/// the parked loop reads the observer alone and integrates nothing.
 #[test]
-fn the_park_clears_the_blend() {
+fn a_park_keeps_the_standing_part_and_empties_the_lead() {
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
@@ -4115,24 +4120,25 @@ fn the_park_clears_the_blend() {
     });
     let mut k = kernel();
     let mut plant = Plant::new(1000);
-    let (mut formed, mut fed, mut parked) = (0i32, 0u32, 0u32);
+    let (mut kept, mut parked) = (None, 0u32);
     for tick in 0..40_000u32 {
         let ran = plant_tick(&mut k, &sh, &mut plant);
-        let (standing, c) = (
-            k.medium.omega_blend.standing_q16(),
-            k.medium.omega_blend.lead_q16(),
-        );
-        if k.medium.life != phases::Life::Parked {
-            formed = formed.max(standing.abs());
-            fed += (ran == phase::OBSERVER && k.medium.omega_bemf.is_some()) as u32;
-        } else if ran == phase::VELOCITY {
-            assert_eq!((standing, c), (0, 0), "tick {tick}");
-            parked += 1;
+        if k.medium.life != phases::Life::Parked || ran != phase::VELOCITY {
+            continue;
         }
+        let standing = k.medium.omega_blend.standing_q16();
+        let kept = *kept.get_or_insert(standing);
+        assert!(
+            kept.abs() > 16 << 16,
+            "tick {tick}: the park left a standing part of {kept}"
+        );
+        assert_eq!(standing, kept, "tick {tick}");
+        assert_eq!(k.medium.omega_blend.lead_q16(), 0, "tick {tick}");
+        assert_eq!(k.medium.i_ref_cc, 0, "tick {tick}");
+        assert_eq!(k.medium.vel.integ_ccq16(), 0, "tick {tick}");
+        parked += 1;
     }
     assert_eq!(k.faults.mask(), 0);
-    assert!(fed > 100, "{fed} boxcars fed the move");
-    assert!(formed > 16 << 16, "a standing part of {formed} on the way");
     assert!(parked > 1000, "{parked} parked periods");
 }
 
@@ -4246,7 +4252,9 @@ fn ke_feedforward_rides_the_profile_never_an_estimate() {
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 0;
     });
-    for n in 0..2000u16 {
+    // 300 ms: the seed's viscous word is the observer's slowest pole, so
+    // after the 1000-count step its speed reads under 1000 c/s until 175 ms
+    for n in 0..6000u16 {
         k.on_scan(frame(1000 + n / 10, BIAS), &sh);
     }
     assert!(
@@ -4348,7 +4356,6 @@ impl Plant {
             vmotor_a_trough: va,
             vmotor_b: vb,
             vmotor_b_trough: vb,
-            vref_raw: 1489,
             vbus_raw: vbus_raw(self.vbus),
             ntc_raw: 2048,
         }
@@ -4805,6 +4812,30 @@ fn hard_wall_stall_yields() {
     assert_eq!(k.faults.mask(), 0, "Yield never latches");
 }
 
+/// The same wall with the position error check live: the profile's lead
+/// passes `pos_error_counts` early in the run, but the fold lands inside
+/// the timer's 500 ms and the timer does not run while it is latched, so
+/// the wall is held with no fault for the whole 1.2 s.
+#[test]
+fn a_wall_held_under_yield_never_latches_position_error() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.goal_position = 3500;
+    });
+    let mut k = kernel();
+    let mut plant = Plant::new(500);
+    plant.frozen = true;
+    let mut folded = false;
+    for n in 0..24_000 {
+        run_plant(&mut k, &sh, &mut plant, 1);
+        folded |= k.medium.limits.stalled();
+        assert_eq!(k.faults.mask(), 0, "tick {n}");
+    }
+    assert!(folded, "the press never folded");
+}
+
 #[test]
 fn hard_wall_stall_faults() {
     let sh = Shared::new();
@@ -5240,6 +5271,205 @@ fn observer_measures_what_pos_q4_reads() {
     }
 }
 
+// --- The position reading's current terms ---------------------------------
+
+/// Half an amp through the development board's sense chain
+/// (`current_counts(500, 60, 14_884, 3300)`).
+const HALF_AMP_CC: i32 = 554;
+
+/// The development board's counts per amp, unrounded.
+const CC_PER_A: f64 = 14_884.0 * 60.0 * 4096.0 / 3_300_000.0;
+
+/// A booted kernel, torque off, with the observer's gains and the two
+/// current terms written.
+fn pot_current_rig(sh: &Shared, steady: u16, fast: u16) -> Kernel<FakeIo> {
+    sh.table.with_mut(|t| {
+        t.config.fusion.l1_q016 = 1 << 14;
+        t.config.fusion.l2_q88 = 1 << 8;
+        t.config.fusion.pot_steady_counts_per_a = steady;
+        t.config.fusion.pot_fast_counts_per_a = fast;
+    });
+    let mut k = kernel();
+    ticks(&mut k, sh, frame(2000, BIAS), 4 * DECIM_MED as u32);
+    k
+}
+
+/// `n` VELOCITY steps of the terms on `i_ref`, then the reading's shift
+/// off the pot, Q4.
+fn shift_after(k: &mut Kernel<FakeIo>, sh: &Shared, i_ref: i32, n: u32) -> i32 {
+    k.medium.i_ref_cc = i_ref;
+    for _ in 0..n {
+        k.medium.pot_current.step(i_ref, &k.cfg.pot_gains);
+    }
+    k.medium.reading(2000, sh).0 as i32 - phases::pos_q4(sh, false, 2000) as i32
+}
+
+/// `k` counts per amp at `i_ref` current counts, Q4.
+fn counts_q4(k: u16, i_ref: i32) -> f64 {
+    k as f64 * i_ref as f64 / CC_PER_A * 16.0
+}
+
+/// Both terms at 0: the observer's measurement is `pos_q4`'s, bit for
+/// bit, on every code under every reference the band allows.
+#[test]
+fn the_current_terms_at_zero_leave_the_reading_alone() {
+    let sh = Shared::new();
+    let mut k = pot_current_rig(&sh, 0, 0);
+    let lim = u16::MAX as i32;
+    for i_ref in [0, 1, -1, HALF_AMP_CC, -HALF_AMP_CC, 1200, lim, -lim] {
+        k.medium.pot_current.step(i_ref, &k.cfg.pot_gains);
+        for raw in 0..=4095u16 {
+            assert_eq!(
+                k.medium.reading(raw, &sh),
+                phases::pos_q4_band_gain(&sh, false, raw),
+                "i_ref {i_ref} raw {raw}"
+            );
+        }
+    }
+}
+
+/// The steady term alone: a held current shifts the reading by the term
+/// times the current, either sign, within one count.
+#[test]
+fn the_steady_term_reads_its_gain_times_a_held_current() {
+    for i_ref in [HALF_AMP_CC, -HALF_AMP_CC] {
+        let sh = Shared::new();
+        let mut k = pot_current_rig(&sh, 440, 0);
+        let got = shift_after(&mut k, &sh, i_ref, 4096);
+        let want = counts_q4(440, i_ref);
+        assert!(
+            (got as f64 - want).abs() <= 16.0,
+            "{i_ref}: {got} vs {want}"
+        );
+    }
+}
+
+/// The fast term alone: a step of the current moves the reading at once,
+/// by more than half the term times the step at its peak, and the reading
+/// returns to the pot as the slow average catches up.
+#[test]
+fn the_fast_term_follows_a_current_step_and_returns_to_the_pot() {
+    let sh = Shared::new();
+    let mut k = pot_current_rig(&sh, 0, 440);
+    let full = counts_q4(440, HALF_AMP_CC);
+    let first = shift_after(&mut k, &sh, HALF_AMP_CC, 1);
+    assert!(first > 0, "{first}");
+    let peak = (0..128)
+        .map(|_| shift_after(&mut k, &sh, HALF_AMP_CC, 1))
+        .max()
+        .unwrap();
+    assert!(peak as f64 > full / 2.0, "{peak} vs {full}");
+    let rest = shift_after(&mut k, &sh, HALF_AMP_CC, 4096);
+    assert!(rest.abs() <= 16, "{rest}");
+}
+
+/// The corrected reading saturates at both ends of its range.
+#[test]
+fn the_corrected_reading_saturates_at_its_ends() {
+    let lim = u16::MAX as i32;
+    let sh = Shared::new();
+    let mut k = pot_current_rig(&sh, 2000, 2000);
+    for _ in 0..4096 {
+        k.medium.pot_current.step(lim, &k.cfg.pot_gains);
+        assert_eq!(k.medium.reading(4095, &sh).0, u16::MAX);
+    }
+    for _ in 0..4096 {
+        k.medium.pot_current.step(-lim, &k.cfg.pot_gains);
+    }
+    assert_eq!(k.medium.reading(0, &sh).0, 0);
+}
+
+/// The observer innovates on the corrected reading: seeded there, one
+/// step on the same sample leaves the estimate where it was.
+#[test]
+fn the_observer_measures_the_corrected_reading() {
+    let sh = Shared::new();
+    let mut k = pot_current_rig(&sh, 440, 0);
+    let shift = shift_after(&mut k, &sh, HALF_AMP_CC, 4096);
+    assert!(shift > 0);
+    let pos = (phases::pos_q4(&sh, false, 2000) as i32 + shift) as u16;
+    k.medium.fusion.seed(pos);
+    k.medium.observe(2000, &k.cfg, &sh, &k.fast);
+    assert_eq!(k.medium.fusion.theta_q16(), FusionObs::seed_theta_q16(pos));
+    assert_eq!(k.medium.fusion.omega_q16(), 0);
+}
+
+/// The term OBSERVER adds at period n is built from the references
+/// VELOCITY left at periods up to n - 1, one step a period: a reference
+/// model fed each VELOCITY's reference matches the kernel's term ahead of
+/// every OBSERVER, OBSERVER leaves the term as it found it, and its
+/// reading is the pot with the model's term on it.
+#[test]
+fn the_observer_takes_the_term_the_last_velocity_built() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.config.fusion.pot_steady_counts_per_a = 330;
+        t.config.fusion.pot_fast_counts_per_a = 440;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.torque_enable = true;
+    });
+    let mut k = kernel();
+    let mut model = pot_current::PotCurrent::new();
+    let f = frame(2000, BIAS);
+    let (mut last, mut moved) = (0, 0u32);
+    for period in 0..400i32 {
+        let goal = ((period * 37) % 601 - 300) as i16;
+        sh.table
+            .with_mut(|t| t.control.lifecycle.goal_current = goal);
+        for _ in 0..DECIM_MED {
+            let p = k.phase;
+            if p == phase::OBSERVER {
+                assert_eq!(k.medium.pot_current.term_q4(), model.term_q4(), "{period}");
+                let pot = phases::pos_q4(&sh, false, f.pos);
+                assert_eq!(k.medium.reading(f.pos, &sh).0, model.reading(pot));
+            }
+            k.on_scan(f, &sh);
+            if p == phase::OBSERVER {
+                assert_eq!(k.medium.pot_current.term_q4(), model.term_q4(), "{period}");
+            }
+            if p == phase::VELOCITY {
+                model.step(k.medium.i_ref_cc, &k.cfg.pot_gains);
+                moved += (k.medium.i_ref_cc != last) as u32;
+                last = k.medium.i_ref_cc;
+            }
+        }
+    }
+    assert_eq!(k.faults.mask(), 0);
+    assert!(moved > 300, "the reference moved {moved} times");
+    assert_ne!(model.term_q4(), 0);
+}
+
+/// The torque edge clears the stored term and both averages with the
+/// reference: the OBSERVER after torque off reads the pot, and so does
+/// every one after it, not a decaying push.
+#[test]
+fn the_torque_edge_clears_the_current_terms() {
+    let sh = Shared::new();
+    seed(&sh);
+    sh.table.with_mut(|t| {
+        t.config.fusion.pot_steady_counts_per_a = 440;
+        t.config.fusion.pot_fast_counts_per_a = 440;
+        t.control.lifecycle.mode = Mode::Current;
+        t.control.lifecycle.goal_current = HALF_AMP_CC as i16;
+        t.control.lifecycle.torque_enable = true;
+    });
+    let f = frame(2000, BIAS);
+    let mut k = kernel();
+    ticks(&mut k, &sh, f, 400 * DECIM_MED as u32);
+    assert!(k.medium.i_ref_cc > 0, "{}", k.medium.i_ref_cc);
+    assert_ne!(k.medium.pot_current.term_q4(), 0);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+    run_to(&mut k, &sh, f, phase::CONTROL);
+    k.on_scan(f, &sh);
+    assert_eq!(k.medium.i_ref_cc, 0);
+    assert_eq!(k.medium.pot_current.term_q4(), 0);
+    run_to(&mut k, &sh, f, phase::SPEED);
+    assert_eq!(k.medium.pot_current.term_q4(), 0);
+    assert_eq!(shift_after(&mut k, &sh, 0, 0), 0);
+}
+
 /// What a held OpenLoop drive publishes from `f` under `map`: the held
 /// current, the differential, the rail and the NTC temperature. The raw
 /// fields of the tick block are `f`'s own codes.
@@ -5389,11 +5619,10 @@ fn the_zero_the_rail_and_the_ntc_read_every_wide_code_mid_band() {
     }
 }
 
-/// The ten raw fields of a tick block, as the frame carries them.
-fn raw_fields(t: &TelemetryTick) -> [u16; 10] {
+/// The nine raw fields of a tick block, as the frame carries them.
+fn raw_fields(t: &TelemetryTick) -> [u16; 9] {
     [
         t.pos,
-        t.vref_raw,
         t.vbus_raw,
         t.ntc_raw,
         t.current_raw,
@@ -5420,13 +5649,11 @@ fn a_written_map_leaves_every_raw_field_alone() {
         vmotor_b: 0x0ff,
         vbus_raw: 0xaff,
         ntc_raw: 0x7ff,
-        vref_raw: 0x5ff,
         vmotor_a_trough: 0xbff,
         vmotor_b_trough: 0x0ff,
     };
     let codes = [
         f.pos,
-        f.vref_raw,
         f.vbus_raw,
         f.ntc_raw,
         f.current,
@@ -6097,6 +6324,133 @@ fn openloop_held_at_the_soft_wall_never_stalls() {
     assert_eq!(k.fast.duty_q15, 0);
 }
 
+/// The physical stops the off pins run against.
+const STOP_LO: i32 = 500;
+const STOP_HI: i32 = 3000;
+
+/// Soft limits 0 / 0, off, between the stops: the seed with the stops in
+/// place of the soft limits.
+fn seed_soft_off(sh: &Shared) {
+    seed(sh);
+    sh.table.with_mut(|t| {
+        t.config.pos_phys.pos_min_phys_counts = STOP_LO;
+        t.config.pos_phys.pos_max_phys_counts = STOP_HI;
+        t.config.pos_soft.pos_min_soft_counts = 0;
+        t.config.pos_soft.pos_max_soft_counts = 0;
+    });
+}
+
+/// Torque on in OpenLoop at rest at `pos`, stopped ahead of the CONTROL
+/// phase as `permit_rig`.
+fn soft_off_rest(sh: &Shared, pos: u16) -> Kernel<FakeIo> {
+    seed_soft_off(sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.mode = Mode::OpenLoop;
+        t.control.lifecycle.torque_enable = true;
+    });
+    let mut k = kernel();
+    for _ in 0..400 {
+        k.on_scan(frame(pos, BIAS), sh);
+    }
+    run_to(&mut k, sh, frame(pos, BIAS), phase::CONTROL);
+    k
+}
+
+/// With the soft limits off the endstop wall is the same wall at the
+/// physical stops: at or past a stop the current toward it is 0, the
+/// stall permit lifts it, and inside the stops the band stays open.
+#[test]
+fn off_soft_limits_wall_at_the_physical_stops() {
+    let sh = Shared::new();
+    let k = soft_off_rest(&sh, 2000);
+    assert_eq!(
+        (
+            k.cfg.pos_soft.pos_min_soft_counts,
+            k.cfg.pos_soft.pos_max_soft_counts
+        ),
+        (STOP_LO, STOP_HI),
+        "the take puts the stops in place of the soft limits"
+    );
+    assert_eq!(
+        sh.table.with(|t| t.config.pos_soft.pos_min_soft_counts | t.config.pos_soft.pos_max_soft_counts),
+        0,
+        "the table keeps the host's 0 / 0"
+    );
+    assert!(k.medium.i_band.lo < 0 && k.medium.i_band.hi > 0);
+    assert_eq!(limit_flags(&sh), 0);
+
+    for (pos, top) in [
+        (STOP_HI as u16, true),
+        (PAST_WALL, true),
+        (STOP_LO as u16, false),
+        (STOP_LO as u16 - 100, false),
+    ] {
+        let sh = Shared::new();
+        let mut k = soft_off_rest(&sh, pos);
+        let b = k.medium.i_band;
+        let (toward, away) = if top { (b.hi, -b.lo) } else { (-b.lo, b.hi) };
+        assert_eq!(toward, 0, "at {pos}: current toward the stop");
+        assert!(away > 0, "at {pos}: the way back stays open");
+        assert_eq!(limit_flags(&sh), limits::flag::ENDSTOP, "at {pos}");
+        write_permit(&sh);
+        for _ in 0..DECIM_MED {
+            k.on_scan(frame(pos, BIAS), &sh);
+        }
+        let b = k.medium.i_band;
+        assert_eq!(
+            (b.lo, b.hi),
+            (-away, away),
+            "at {pos}: the permit lifts the wall"
+        );
+        assert_eq!(limit_flags(&sh), limits::flag::PERMIT, "at {pos}");
+    }
+}
+
+/// A stop's own commit moves the wall while the soft limits are off: the
+/// physical stops are kernel inputs.
+#[test]
+fn off_soft_limits_follow_a_stop_write() {
+    let sh = Shared::new();
+    let mut k = soft_off_rest(&sh, PAST_WALL);
+    assert_eq!(k.medium.i_band.hi, 0);
+    write_config(&sh, |t| t.config.pos_phys.pos_max_phys_counts = 3600);
+    for _ in 0..2 * DECIM_MED {
+        k.on_scan(frame(PAST_WALL, BIAS), &sh);
+    }
+    assert_eq!(k.cfg.pos_soft.pos_max_soft_counts, 3600);
+    assert!(k.medium.i_band.hi > 0, "the wall moved out to the new stop");
+    assert_eq!(limit_flags(&sh), 0);
+}
+
+/// With the soft limits off a Position goal past a physical stop lands at
+/// the stop.
+#[test]
+fn off_soft_limits_clamp_goals_to_the_physical_stops() {
+    for (goal, stop) in [(3900, STOP_HI), (-100, STOP_LO)] {
+        let sh = Shared::new();
+        seed_soft_off(&sh);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.torque_enable = true;
+            t.control.lifecycle.goal_position = goal;
+            t.config.fault_cfg.pos_error_counts = u16::MAX;
+            t.config.limits.stall_tau_trip_counts = u16::MAX;
+        });
+        let mut k = kernel();
+        let mut plant = Plant::new(2000);
+        run_plant(&mut k, &sh, &mut plant, 40_000);
+        assert_eq!(k.faults.mask(), 0, "goal {goal}");
+        assert_eq!(
+            k.medium.traj.theta_star_q16(),
+            stop << 16,
+            "goal {goal}: the profile lands at the stop"
+        );
+        assert_eq!(
+            loops::trajectory::TrajGen::goal_q16(goal, &k.cfg.pos_soft),
+            stop << 16
+        );
+    }
+}
+
 /// The same push pinned by the current limit mid travel is a stall.
 #[test]
 fn openloop_pinned_mid_travel_still_stalls() {
@@ -6199,9 +6553,10 @@ impl TelStream for HoldTel {
 }
 
 /// The kernel holds the TX lane on every tick that runs a SLOW stage (due
-/// or finish) and on no other: never a configuration take's tick, never a
-/// plain one. The stages are the budget probe's (`Events::between` on the
-/// tags).
+/// or finish) and on no other but OBSERVER and TRAJECTORY
+/// (`observer_and_trajectory_ticks_hold_the_tel_lane`): never a
+/// configuration take's tick, never another plain one. The stages are the
+/// budget probe's (`Events::between` on the tags).
 #[test]
 fn slow_stage_ticks_hold_the_tel_lane() {
     let sh = Shared::new();
@@ -6223,6 +6578,7 @@ fn slow_stage_ticks_hold_the_tel_lane() {
         if t == BASE_FAST_TICKS / 2 {
             write_config(&sh, |_| {});
         }
+        let p = k.phase;
         let before = k.probe_tags();
         k.tel.held = false;
         k.on_scan(hot, &sh);
@@ -6231,10 +6587,84 @@ fn slow_stage_ticks_hold_the_tel_lane() {
         for (n, &hit) in seen.iter_mut().zip(&kind) {
             *n += hit as u32;
         }
-        let want = kind[..2].iter().any(|&h| h);
+        let want = kind[..2].iter().any(|&h| h) || lane_held(p);
         assert_eq!(k.tel.held, want, "tick {t}: {kind:?}");
     }
     assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+}
+
+/// What the kernel told the TEL stream on the last tick: the lane held,
+/// and the start rule's answer.
+#[derive(Default)]
+struct GateTel {
+    held: bool,
+    start_held: bool,
+}
+impl TelStream for GateTel {
+    fn on_publish(&mut self, hold_start: impl FnOnce() -> bool) {
+        self.start_held = hold_start();
+    }
+    fn hold(&mut self) {
+        self.held = true;
+    }
+}
+
+/// A kernel on [`GateTel`], settled on a hot frame, and the frame.
+fn gate_kernel(sh: &Shared) -> (Kernel<FakeIo, GateTel>, SensorFrame) {
+    seed(sh);
+    seed_estimate(sh);
+    let mut k = Kernel::with_tel(
+        FakeIo {
+            sensors: FakeSensors,
+            motor: FakeMotor { last: None },
+        },
+        GateTel::default(),
+        TIMING,
+    );
+    let hot = frame(2000, BIAS + 400);
+    settle(&mut k, sh, hot);
+    (k, hot)
+}
+
+/// The phases the kernel holds the TX lane on: the two heaviest plain ticks.
+fn lane_held(p: u8) -> bool {
+    p == phase::OBSERVER || p == phase::TRAJECTORY
+}
+
+/// The kernel holds the TX lane on every OBSERVER and TRAJECTORY tick, as
+/// on a SLOW stage's, and on no other.
+#[test]
+fn observer_and_trajectory_ticks_hold_the_tel_lane() {
+    let sh = Shared::new();
+    let (mut k, hot) = gate_kernel(&sh);
+    let mut seen = [0u32; DECIM_MED as usize];
+    for t in 0..BASE_FAST_TICKS {
+        let p = k.phase;
+        let before = k.probe_tags();
+        k.tel.held = false;
+        k.on_scan(hot, &sh);
+        let ev = Events::between(before, k.probe_tags());
+        let want = ev.slow || ev.finish || lane_held(p);
+        assert_eq!(k.tel.held, want, "tick {t} phase {p}");
+        seen[p as usize] += k.tel.held as u32;
+    }
+    assert!(seen[phase::OBSERVER as usize] > 0 && seen[phase::TRAJECTORY as usize] > 0);
+}
+
+/// A burst starts on CONTROL or SPEED alone, and never while a take is
+/// pending: the start rule the kernel hands the stream holds on every
+/// other phase.
+#[test]
+fn a_burst_starts_only_on_control_or_speed() {
+    let sh = Shared::new();
+    let (mut k, hot) = gate_kernel(&sh);
+    for t in 0..BASE_FAST_TICKS {
+        let p = k.phase;
+        let pending = sh.config_seq() != k.config_seq;
+        k.on_scan(hot, &sh);
+        let want = pending || !(p == phase::CONTROL || p == phase::SPEED);
+        assert_eq!(k.tel.start_held, want, "tick {t} phase {p}");
+    }
 }
 
 /// The bench probe books each tick from the tags it carried from the tick
@@ -6795,9 +7225,9 @@ impl TelStream for StartTel {
 }
 
 /// From a commit to the SPARE_A take that ends it, every tick holds
-/// a burst's start, the take's own included, and after it only the take's
-/// phase does; an odd count holds too, and its take waits for the next
-/// period's SPARE_A.
+/// a burst's start, the take's own included, and after it every phase but
+/// CONTROL and SPEED does; an odd count holds too, and its take waits for
+/// the next period's SPARE_A.
 #[test]
 fn a_pending_take_holds_a_burst_start_through_its_tick() {
     let f = frame(2000, BIAS);
@@ -6834,10 +7264,12 @@ fn a_pending_take_holds_a_burst_start_through_its_tick() {
         let want = if odd_at_install { 15 } else { 5 };
         assert_eq!(take_at, want, "odd at install: {odd_at_install}");
         // tick i runs phase LIMITS + i
-        let install =
-            |i: usize| (phase::LIMITS as usize + i) % DECIM_MED as usize == phase::SPARE_A as usize;
+        let starts = |i: usize| {
+            let p = ((phase::LIMITS as usize + i) % DECIM_MED as usize) as u8;
+            p == phase::CONTROL || p == phase::SPEED
+        };
         let want: heapless::Vec<bool, 64> = (0..k.tel.held.len())
-            .map(|i| i <= take_at || install(i))
+            .map(|i| i <= take_at || !starts(i))
             .collect();
         assert_eq!(k.tel.held, want);
     }
@@ -7477,4 +7909,312 @@ mod streaming {
         k.io.sensors.lost = false;
         stays_off(&mut k, &sh);
     }
+}
+
+// --- A free output the play throws from side to side ------------------------
+
+/// A free output inside the train's play, in the shape the free horn shows
+/// after a long move: the pot rests at one of two places either side of the
+/// goal, a drive kept up for `stuck` ticks throws it to the other in
+/// `flight` ticks, whatever the drive does meanwhile, and it stops dead
+/// there. Undriven it stays where it is: in the rows every rest the loop
+/// drove through ended in a throw, and no parked one did. The motor's side
+/// is a held rotor on `Plant`'s winding.
+struct ThrownShaft {
+    goal: i32,
+    /// The two resting places, counts from the goal: below, above.
+    ends: [i32; 2],
+    stuck: u32,
+    flight: u32,
+    /// The end the pot rests at or flies to: 0 below, 1 above.
+    at: usize,
+    pushed: u32,
+    /// Ticks left of a throw toward `at`.
+    left: u32,
+    throws: u32,
+}
+
+impl ThrownShaft {
+    fn below(goal: i32, ends: [i32; 2], stuck: u32, flight: u32) -> Self {
+        Self {
+            goal,
+            ends,
+            stuck,
+            flight,
+            at: 0,
+            pushed: 0,
+            left: 0,
+            throws: 0,
+        }
+    }
+
+    fn pos(&self) -> i32 {
+        let (to, from) = (self.ends[self.at], self.ends[1 - self.at]);
+        // a throw runs from the other end at a steady speed
+        self.goal + to + (from - to) * self.left as i32 / self.flight as i32
+    }
+
+    /// One FAST tick on the duty the kernel last wrote.
+    fn step(&mut self, duty: i16) -> SensorFrame {
+        if self.left > 0 {
+            self.left -= 1;
+        } else {
+            self.pushed = if duty != 0 { self.pushed + 1 } else { 0 };
+            if self.pushed >= self.stuck {
+                self.pushed = 0;
+                self.at = 1 - self.at;
+                self.left = self.flight;
+                self.throws += 1;
+            }
+        }
+        let v = (duty as i32 * PLANT_VBUS as i32) >> 15;
+        let mag = (v >> PLANT_R_SHIFT).abs();
+        let (va, vb) = if duty >= 0 {
+            (PLANT_VBUS, 40)
+        } else {
+            (40, PLANT_VBUS)
+        };
+        SensorFrame {
+            current: (BIAS as i32 + mag).clamp(0, 4095) as u16,
+            vmotor_a: va,
+            vmotor_a_trough: va,
+            vmotor_b: vb,
+            vmotor_b_trough: vb,
+            ..frame(self.pos() as u16, BIAS)
+        }
+    }
+}
+
+/// What a 2 s hold on a thrown shaft came to.
+struct ThrownHold {
+    /// Ticks driven in the hold's last 500 ms.
+    tail_driven: u32,
+    /// The pot's lowest and highest place in that tail, counts from the goal.
+    tail: (i32, i32),
+    /// The last tick the motor was driven on.
+    last_driven: u32,
+    throws: u32,
+}
+
+/// The kernel of a hold on a [`ThrownShaft`] under a 4-count band and the
+/// stored set's loops, torque on with `goal` set.
+fn thrown_kernel(sh: &Shared, goal: i32) -> Kernel<FakeIo> {
+    seed(sh);
+    sh.table.with_mut(|t| {
+        t.control.lifecycle.torque_enable = true;
+        t.control.lifecycle.goal_position = goal;
+        // the loops and the observer of the development servo's stored set
+        let c = &mut t.config;
+        c.loop_position.pos_deadband_counts = 4;
+        c.loop_position.p_kp_q88 = 5026;
+        c.loop_position.speed_ceiling_cps = 8050;
+        c.loop_position.velocity_limit_cps = 4025;
+        c.loop_position.accel_limit_q88 = 10305;
+        c.loop_velocity.v_kp_q88 = 57;
+        c.loop_velocity.v_ki_q412 = 21;
+        c.loop_velocity.v_kaw_q412 = 96;
+        c.fusion.l1_q016 = 8640;
+        c.fusion.l2_q88 = 3180;
+        c.fault_cfg.pos_error_counts = u16::MAX;
+        // the pot alone places the observer and no load estimate forms: the
+        // plant is a position sequence, not a motor the model could explain
+        t.calib.motor.b_i_q313 = 0;
+    });
+    kernel()
+}
+
+/// A 2 s hold on `plant` ([`thrown_kernel`]), the pot resting at the
+/// plant's low end.
+fn thrown_hold(mut plant: ThrownShaft) -> ThrownHold {
+    let sh = Shared::new();
+    let mut k = thrown_kernel(&sh, plant.goal);
+    let mut out = ThrownHold {
+        tail_driven: 0,
+        tail: (i32::MAX, i32::MIN),
+        last_driven: 0,
+        throws: 0,
+    };
+    for n in 0..2 * SEC {
+        let f = plant.step(k.fast.duty_q15);
+        k.on_scan(f, &sh);
+        let driven = !matches!(last_cmd(&k), MotorCmd::Brake);
+        if driven {
+            out.last_driven = n;
+        }
+        if n >= 2 * SEC - SEC / 2 {
+            out.tail_driven += driven as u32;
+            let at = plant.pos() - plant.goal;
+            out.tail = (out.tail.0.min(at), out.tail.1.max(at));
+        }
+    }
+    assert_eq!(k.faults.mask(), 0);
+    out.throws = plant.throws;
+    out
+}
+
+/// The hunting rule: a hold hunts when the motor is driven on more than 2 %
+/// of the ticks of its last 500 ms.
+const HUNT_TICKS: u32 = SEC / 2 / 50;
+
+/// Where the play throws a free output wider than twice the band, both
+/// resting places lie outside the zone, the dwell never runs and every push
+/// throws the shaft to the other one: the hold drives without end. The rows
+/// of the free horn show it 18 and 19 counts either side of the goal, 15 ms
+/// under a push and 4 ms in flight. A hold the loop has caught and lost
+/// three times running is thrown: at rest inside its reach it parks, and
+/// the reach grows a band for every second loss past the third, to five
+/// bands at most. The shaft rests where a throw left it, inside five
+/// bands, within half a second, and the loop redrove it at least three
+/// times before it gave any accuracy up.
+#[test]
+fn a_hold_the_play_throws_wider_than_the_zone_comes_to_rest() {
+    let h = thrown_hold(ThrownShaft::below(2000, [-18, 19], 300, 80));
+    assert!(
+        h.tail_driven <= HUNT_TICKS && h.tail.0 == h.tail.1,
+        "the hold hunts: {} throws in 2 s, {} of {} ticks driven and the pot from {} to {} in the \
+         last 500 ms",
+        h.throws,
+        h.tail_driven,
+        SEC / 2,
+        h.tail.0,
+        h.tail.1
+    );
+    assert!(h.tail.0.abs() <= 20, "rest {} counts off", h.tail.0);
+    assert!(h.last_driven < SEC / 2, "driven to tick {}", h.last_driven);
+    assert!(
+        (3..=14).contains(&h.throws),
+        "{} throws before the rest",
+        h.throws
+    );
+}
+
+/// The same shaft with one resting place inside the zone, 5 counts above
+/// the goal, and the other 22 below: the shape of most hunting holds in the
+/// rows. The push the loop keeps up through the dwell throws it out of the
+/// zone before the dwell's 64 ms are over. A thrown hold takes the first
+/// rest inside its reach, and the reach starts at the zone, so this hold
+/// ends on the near place: nothing is accepted that today's settled hold
+/// would not accept.
+#[test]
+fn a_thrown_hold_rests_on_the_end_inside_the_zone() {
+    let h = thrown_hold(ThrownShaft::below(2000, [-22, 5], 300, 60));
+    assert!(
+        h.tail_driven <= HUNT_TICKS && h.tail.0 == h.tail.1,
+        "the hold hunts: {} throws in 2 s, {} of {} ticks driven and the pot from {} to {} in the \
+         last 500 ms",
+        h.throws,
+        h.tail_driven,
+        SEC / 2,
+        h.tail.0,
+        h.tail.1
+    );
+    assert_eq!(h.tail.0, 5, "rest");
+    assert!(h.last_driven < SEC / 2, "driven to tick {}", h.last_driven);
+}
+
+/// The wide plant's hold once the loop has lost it three times, before it
+/// came to rest anywhere.
+fn thrown_wide(sh: &Shared) -> (Kernel<FakeIo>, ThrownShaft) {
+    let mut plant = ThrownShaft::below(2000, [-18, 19], 300, 80);
+    let mut k = thrown_kernel(sh, plant.goal);
+    for _ in 0..SEC / 5 {
+        let f = plant.step(k.fast.duty_q15);
+        k.on_scan(f, sh);
+        if k.medium.thrown.lost() >= phases::loops::position::HOLD_THROWN {
+            break;
+        }
+    }
+    assert!(
+        k.medium.thrown.lost() >= phases::loops::position::HOLD_THROWN,
+        "precondition: thrown"
+    );
+    assert!(!k.medium.thrown.at_rest(), "precondition: not at rest");
+    (k, plant)
+}
+
+/// A thrown hold is the plain one again after a new goal, a mode change
+/// and torque off: each starts from a count of 0.
+#[test]
+fn a_goal_a_mode_change_and_the_run_edge_clear_a_thrown_hold() {
+    let sh = Shared::new();
+    let (mut k, mut plant) = thrown_wide(&sh);
+    sh.table
+        .with_mut(|t| t.control.lifecycle.goal_position = plant.goal + 100);
+    for _ in 0..4 * DECIM_MED {
+        let f = plant.step(k.fast.duty_q15);
+        k.on_scan(f, &sh);
+    }
+    assert_ne!(k.medium.traj.omega_star_q16(), 0, "precondition: moving");
+    assert_eq!(k.medium.thrown.lost(), 0, "goal");
+
+    for mode_change in [true, false] {
+        let sh = Shared::new();
+        let (mut k, mut plant) = thrown_wide(&sh);
+        sh.table.with_mut(|t| {
+            if mode_change {
+                t.control.lifecycle.mode = Mode::Velocity;
+            } else {
+                t.control.lifecycle.torque_enable = false;
+            }
+        });
+        for _ in 0..2 * DECIM_MED {
+            let f = plant.step(k.fast.duty_q15);
+            k.on_scan(f, &sh);
+        }
+        assert_eq!(k.medium.thrown.lost(), 0, "mode change {mode_change}");
+    }
+}
+
+/// The loaded rig held in the band, the park never taken and the drive on
+/// to the end of 3 s on a hold in the thrown state `thrown`: what the
+/// state came to.
+fn loaded_thrown_hold(thrown: phases::loops::position::Thrown) -> phases::loops::position::Thrown {
+    let sh = Shared::new();
+    seed(&sh);
+    let (mut k, mut plant) = loaded_hold(&sh, PLANT_LOAD_CPS);
+    assert!(k.medium.life == phases::Life::Held, "precondition: held");
+    let held = k.medium.i_ref_cc;
+    k.medium.thrown = thrown;
+    for n in 0..3 * SEC {
+        let f = plant.step(k.fast.duty_q15);
+        k.on_scan(f, &sh);
+        assert!(k.medium.life == phases::Life::Held, "not held at tick {n}");
+        assert!(
+            !matches!(last_cmd(&k), MotorCmd::Brake),
+            "braked at tick {n}"
+        );
+    }
+    assert_eq!(
+        k.medium.i_ref_cc.signum(),
+        held.signum(),
+        "the held current"
+    );
+    assert_eq!(k.faults.mask(), 0);
+    k.medium.thrown
+}
+
+/// A thrown hold parks only a shaft the plain hold calls free. A loaded
+/// shaft at rest in the band whose catch was lost nine times, the count
+/// the widest reach takes, is held on its current as before: a park would
+/// drop the current that holds it, and with it the press the stall timer
+/// counts. On the gravity arm's rows the first landing under a load loses
+/// the catch three to six times, and a park taken there dropped the arm.
+#[test]
+fn a_thrown_hold_never_parks_a_loaded_shaft() {
+    let thrown = loaded_thrown_hold(phases::loops::position::Thrown::lost_times(9));
+    assert!(!thrown.at_rest());
+    assert_eq!(thrown.lost(), 9, "nothing was lost in a still, held hold");
+}
+
+/// A load that comes onto a shaft the thrown hold has parked ends the
+/// park on the first period, before the shaft moves and before VELOCITY
+/// empties the integral: the count clears and the plain hold keeps the
+/// current.
+#[test]
+fn a_load_ends_the_thrown_holds_park_at_once() {
+    let thrown = loaded_thrown_hold(phases::loops::position::Thrown::parked_at(
+        2000,
+        phases::loops::position::HOLD_THROWN,
+    ));
+    assert_eq!((thrown.lost(), thrown.at_rest()), (0, false));
 }
