@@ -30,8 +30,8 @@ pub mod telemetry_ext;
 
 pub use burst::{BurstRegs, BurstWindow};
 pub use calib::{
-    CalibGear, CalibKinematics, CalibMotor, CalibMotorExt, CalibPot, CalibRegs, CalibSense,
-    CalibSenseExt, CalibStamp, CalibThermal,
+    CalibBoard, CalibGear, CalibKinematics, CalibMotor, CalibMotorExt, CalibPot, CalibRegs,
+    CalibSense, CalibSenseExt, CalibThermal, Characterization, NtcSite,
 };
 pub use config::{
     BaudRate, ConfigCommon, ConfigFaultCfg, ConfigFusion, ConfigLimits, ConfigLoopCurrent,
@@ -113,14 +113,13 @@ impl ControlTableCell {
             cfg.limits.drive_polarity = p.drive_polarity;
             cfg.limits.stall_omega_max_cps = config::DEFAULT_STALL_OMEGA_MAX_CPS;
             cfg.limits.stall_time_ticks = config::DEFAULT_STALL_TIME_TICKS;
-            cfg.limits.i_cont_counts = p.i_cont_counts;
+            cfg.limits.yield_current_counts = p.yield_current_counts;
             cfg.limits.stall_release_counts = p.stall_release_counts;
             cfg.limits.stall_tau_trip_counts = config::STALL_TAU_TRIP_OFF;
             cfg.limits.oc_trip_counts = p.oc_trip_counts;
             cfg.limits.oc_trip_ticks = p.oc_trip_ticks;
             cfg.limits.thermal_tau_s = p.thermal_tau_s;
             cfg.thermal.cutoff_cc = p.cutoff_cc;
-            cfg.thermal.v_undervolt_counts = p.v_undervolt_counts;
             cfg.fault_cfg.pos_error_counts = config::DEFAULT_POS_ERROR_COUNTS;
             cfg.fault_cfg.pos_error_time_ticks = config::DEFAULT_POS_ERROR_TIME_TICKS;
             cfg.fault_cfg.sensor_delta_max = config::DEFAULT_SENSOR_DELTA_MAX;
@@ -159,6 +158,27 @@ impl ControlTableCell {
             t.calib.sense = *sense;
             t.calib.sense_ext = *ext;
             t.calib.pwm.pwm_period_ticks = pwm_period_ticks;
+        });
+    }
+
+    /// Stamp the RO board facts block (protocol sec 5.5). Caller must be
+    /// sole writer (install-time, pre-IRQ), after the calib overlay.
+    #[inline(never)]
+    pub fn seed_calib_board(&self, board: &CalibBoard, ntc_site: NtcSite) {
+        // SAFETY: install-time, pre-IRQ, sole writer.
+        self.with_mut(|t| {
+            t.calib.ntc_site.ntc_site = ntc_site as u8;
+            let dst = core::ptr::from_mut(&mut t.calib.board).cast::<u16>();
+            let src = core::ptr::from_ref(board).cast::<u16>();
+            // The opaque count keeps the copy a loop (unrolled, it is a
+            // load and a store per word); the volatile store keeps it from
+            // becoming the memcpy a struct assignment lowers to, which the
+            // no-mem gate refuses outside bringup.
+            let words = core::hint::black_box(core::mem::size_of::<CalibBoard>() / 2);
+            for i in 0..words {
+                // SAFETY: CalibBoard is repr(C) halfwords; `i` is inside both.
+                unsafe { dst.add(i).write_volatile(src.add(i).read()) };
+            }
         });
     }
 
@@ -382,13 +402,13 @@ mod tests {
     }
 
     /// Pins the CALIB layout: the kernel's blocks at the region front, then
-    /// the rest of the host-written blocks contiguous through the stamp, the
-    /// RO board facts behind them; the gear class took the first reserved
-    /// byte after those, so nothing before it moved.
+    /// the rest of the host-written blocks contiguous through the
+    /// kinematics, the RO board facts right behind them, then the gear
+    /// class.
     #[test]
     fn calib_layout_keeps_the_host_written_blocks_contiguous() {
         use super::calib::addr::{
-            gear, kinematics, motor, motor_ext, pot, pwm, sense, sense_ext, stamp, thermal,
+            gear, kinematics, motor, motor_ext, pot, pwm, sense, sense_ext, thermal,
         };
         assert_eq!(motor::R_Q12, super::CALIB_BASE_ADDR);
         assert_eq!(motor::KE_VPC_Q, 0x08A);
@@ -400,52 +420,88 @@ mod tests {
         assert_eq!(motor_ext::KE_UVS_PER_RAD, 0x0A0);
         assert_eq!(pot::RAW_MIN, 0x0A4);
         assert_eq!(kinematics::GEAR_RATIO_CENTI, 0x0AC);
-        assert_eq!(stamp::PLANT_STAMP, 0x0AE);
-        assert_eq!(sense::SHUNT_R_MOHM, 0x0B0);
-        assert_eq!(sense_ext::RAIL_DROP_MV, 0x0CC);
-        assert_eq!(sense_ext::VMOTOR_BIAS_TOP_OHM, 0x0CE);
-        assert_eq!(sense_ext::VMOTOR_BIAS_BOT_OHM, 0x0D0);
-        assert_eq!(pwm::PWM_PERIOD_TICKS, 0x0D2);
-        assert_eq!(gear::GEAR_CLASS, 0x0D4);
+        assert_eq!(sense::SHUNT_R_MOHM, 0x0AE);
+        assert_eq!(sense_ext::RAIL_DROP_MV, 0x0CA);
+        assert_eq!(sense_ext::VMOTOR_BIAS_TOP_OHM, 0x0CC);
+        assert_eq!(sense_ext::VMOTOR_BIAS_BOT_OHM, 0x0CE);
+        assert_eq!(pwm::PWM_PERIOD_TICKS, 0x0D0);
+        assert_eq!(gear::GEAR_CLASS, 0x0D2);
         let f = ControlTable::FIELDS;
         let rw = |lo: u16, hi: u16| {
             f.iter()
                 .filter(|d| d.addr >= lo && d.addr < hi)
                 .all(|d| d.writable)
         };
-        assert!(rw(motor::R_Q12, stamp::PLANT_STAMP + 2));
+        assert!(rw(motor::R_Q12, kinematics::GEAR_RATIO_CENTI + 2));
         assert!(!rw(sense::SHUNT_R_MOHM, pwm::PWM_PERIOD_TICKS + 2));
         assert!(rw(gear::GEAR_CLASS, gear::GEAR_CLASS + 1));
     }
 
     /// The ADC wide-code map takes the reserved bytes right behind the gear
-    /// class, one byte per slot, host-written, outside the plant stamp; the
-    /// rest of the tail stays reserved, so the region keeps its size.
+    /// class, one byte per slot, host-written; the board facts follow it,
+    /// read-only, and the rest of the tail from 0x12E stays reserved, so the
+    /// region keeps its size.
     #[test]
     fn calib_adc_appends_after_gear() {
-        use super::calib::addr::{adc, gear};
+        use super::calib::addr::{adc, board, gear, ntc_site};
+        use super::calib::{CalibBoard, SETTLE_WORDS};
         use crate::adc::ADC_WIDE_SLOTS;
-        assert_eq!(gear::GEAR_CLASS, 0x0D4);
-        assert_eq!(adc::ADC_WIDE_MID_Q4, 0x0D5);
+        assert_eq!(gear::GEAR_CLASS, 0x0D2);
+        assert_eq!(adc::ADC_WIDE_MID_Q4, 0x0D3);
         let f = ControlTable::FIELDS;
         let w = f.iter().find(|d| d.name == "adc_wide_mid_q4").unwrap();
-        assert_eq!(w.addr, 0x0D5);
+        assert_eq!(w.addr, 0x0D3);
         assert_eq!(w.width, ADC_WIDE_SLOTS as u16);
         assert_eq!(w.kind, FieldKind::Bytes);
         assert!(w.writable);
-        assert!(!crate::stamp::COVERED_NAMES.contains(&"adc_wide_mid_q4"));
+        assert_eq!(ntc_site::NTC_SITE, 0x0E3);
+        assert_eq!(
+            [
+                board::BRIDGE_MIN_TICKS,
+                board::I_SETTLE_START_TICKS,
+                board::I_SETTLE_Q15,
+                board::OC_TRIP_MA,
+                board::OC_TRIP_US,
+                board::RAIL_SOURCE_MOHM,
+                board::WINDOW_SCALE_Q15,
+                board::TERMINAL_OFFSET_Q4,
+                board::BRAKE_LOOP_MOHM,
+                board::CREST_SAMPLE_TICKS,
+                board::SHUNT_ON_LAG_Q4,
+                board::TAP_ON_LAG_Q4,
+                board::OFF_LAG_Q4,
+                board::SHUNT_SETTLE_Q4,
+            ],
+            [
+                0x0E4, 0x0E6, 0x0E8, 0x118, 0x11A, 0x11C, 0x11E, 0x120, 0x122, 0x124, 0x126, 0x128,
+                0x12A, 0x12C,
+            ]
+        );
+        let s = f.iter().find(|d| d.name == "i_settle_q15").unwrap();
+        assert_eq!(s.width, 2 * SETTLE_WORDS as u16);
+        assert_eq!(s.kind, FieldKind::Bytes);
+        let tail = 0x12E;
+        assert_eq!(
+            board::BRIDGE_MIN_TICKS + core::mem::size_of::<CalibBoard>() as u16,
+            tail
+        );
+        assert!(
+            f.iter()
+                .filter(|d| (ntc_site::NTC_SITE..tail).contains(&d.addr))
+                .all(|d| !d.writable),
+            "every board fact is read-only"
+        );
         let calib_end = super::CALIB_BASE_ADDR + super::CALIB_REGION_SIZE;
         assert!(
             f.iter()
-                .filter(|d| d.name != w.name)
-                .all(|d| d.addr + d.width <= w.addr || d.addr >= calib_end),
+                .all(|d| d.addr + d.width <= tail || d.addr >= calib_end),
             "the rest of the tail stays reserved"
         );
     }
 
     /// The position reading's current terms close the fusion block, ahead
     /// of the fault thresholds, which run to the region's end; both export
-    /// their bound and stay outside the plant stamp, as tuning parameters.
+    /// their bound, as tuning parameters.
     #[test]
     fn config_current_terms_close_the_fusion_block() {
         use super::config::addr::{fault_cfg, fusion};
@@ -474,7 +530,6 @@ mod tests {
                 (None, Some(POT_COUNTS_PER_A_MAX as i32)),
                 "{name}"
             );
-            assert!(!crate::stamp::COVERED_NAMES.contains(&name), "{name}");
         }
     }
 

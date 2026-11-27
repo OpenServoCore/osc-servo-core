@@ -21,6 +21,8 @@ const ARR: u16 = 1200;
 /// A non-unity rail scale (22k/10k tap over 20k/10k terminals), so the rig
 /// exercises the rescale.
 const VBUS_SCALE_Q15: u32 = 34952;
+/// The rig board's rail floor, vcounts: the rail sits 800 over it.
+const RAIL_FLOOR: u16 = 2200;
 
 // The chip-side const-eval for a 20 kHz FAST rate (MED 2 kHz).
 const TIMING: KernelTiming = KernelTiming {
@@ -33,6 +35,7 @@ const TIMING: KernelTiming = KernelTiming {
     bemf_min_ticks: 0,
     bridge_min_ticks: 27,
     i_settle_gain: window::SettleGain::UNITY,
+    rail_floor_counts: RAIL_FLOOR,
     // the development board's sense chain
     brush_dev_max: bemf::brush_dev_max(60, 14_884, 3300),
     amps_per_count_q17: pot_current::amps_per_count_q17(60, 14_884, 3300),
@@ -102,7 +105,7 @@ fn seed(shared: &Shared) {
         c.limits.drive_polarity = true;
         c.limits.stall_omega_max_cps = 500;
         c.limits.stall_time_ticks = ms_ticks(50);
-        c.limits.i_cont_counts = 300;
+        c.limits.yield_current_counts = 300;
         c.limits.stall_release_counts = 150;
         c.limits.stall_tau_trip_counts = 1200;
         c.limits.oc_trip_counts = 2400;
@@ -110,7 +113,6 @@ fn seed(shared: &Shared) {
         c.limits.openloop_zero_brake = false;
         c.limits.thermal_tau_s = 4;
         c.thermal.cutoff_cc = 10000;
-        c.thermal.v_undervolt_counts = 2200;
         // 1200 counts over 200 vcounts: 6 counts per vcount
         c.fault_cfg.rail_fold_q8 = 6 << 8;
         c.fusion.l1_q016 = 16384;
@@ -936,7 +938,7 @@ fn limit_flags_name_the_governor() {
     }
     assert!(k.fast.duty_q15 < 8000, "governed");
 
-    // yield: Current mode at the limit, the held current over i_cont on a
+    // yield: Current mode at the limit, the held current over yield_current on a
     // still shaft, folds; then a goal under the fold leaves only the fold
     // standing (the held current stays over the release)
     let sh = Shared::new();
@@ -969,7 +971,7 @@ fn limit_flags_name_the_governor() {
     assert_eq!(k.faults.mask(), 0);
 
     // the terms: the goal caps a Velocity drive and not an OpenLoop one,
-    // a long hold over i_cont folds nothing (bit 4 is retired), the rail a
+    // a long hold over yield_current folds nothing (bit 4 is retired), the rail a
     // sag into the band; each names itself
     let sh = Shared::new();
     seed(&sh);
@@ -1001,7 +1003,7 @@ fn limit_flags_name_the_governor() {
     );
     assert_eq!(sh.table.with(|t| t.telemetry.estimates.i_lim_counts), 1200);
     // 400 counts held for 156 SLOW periods (2.5 s) against a 300-count
-    // rating: nothing folds on the heat alone
+    // yield current: nothing folds on the heat alone
     for _ in 0..DECIM_MED as u32 * DECIM_SLOW as u32 * 156 {
         k.on_scan(frame(2000, BIAS + 400), &sh);
     }
@@ -1019,7 +1021,7 @@ fn limit_flags_name_the_governor() {
         (e.i_lim_counts as i32, e.vbus_counts as i32)
     });
     // 1200 counts over the 200-vcount band: 6 counts per vcount over the floor
-    let want = (vbus - 2200) * 6;
+    let want = (vbus - RAIL_FLOOR as i32) * 6;
     assert!(
         (want - 1..=want).contains(&sagged),
         "sagged={sagged} vbus={vbus}"
@@ -1044,8 +1046,14 @@ fn limit_flags_name_the_governor() {
     assert_eq!(limit_flags(&sh), flag::ENDSTOP, "torque off ends the lease");
 }
 
+/// A rail under the floor, where an undervolt fault once latched, faults
+/// nothing: the fold holds the current band at 0 with the bridge enabled,
+/// eases it back through the band as the rail recovers, and lets go of it
+/// over the band.
 #[test]
-fn undervolt_follows_the_rail_tap_through_bridge_off() {
+fn a_rail_under_the_floor_folds_and_never_faults() {
+    use limits::flag;
+
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
@@ -1054,42 +1062,89 @@ fn undervolt_follows_the_rail_tap_through_bridge_off() {
         t.control.lifecycle.goal_duty = 8192;
     });
     let mut k = kernel();
+    let i_lim = |sh: &Shared| sh.table.with(|t| t.telemetry.estimates.i_lim_counts);
     // sagged rail on the direct tap; the terminal taps are irrelevant
     let mut sagged = frame(2000, BIAS);
     sagged.vbus_raw = vbus_raw(1000);
-    for _ in 0..400 {
+    for _ in 0..400 * DECIM_MED as u32 {
         k.on_scan(sagged, &sh);
     }
-    assert_eq!(k.faults.mask(), faults::BIT_UNDER_VOLT, "sag latches");
-    assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
-    // the tap keeps sampling with the bridge off: an ack against a still
-    // sagged rail re-latches, an ack against a recovered rail sticks
-    sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
-    for _ in 0..400 {
-        k.on_scan(sagged, &sh);
+    assert_eq!(k.faults.mask(), 0, "a sag under the floor faults nothing");
+    assert_eq!(k.faults.code(), faults::CODE_NONE);
+    assert!(!matches!(last_cmd(&k), MotorCmd::Disabled));
+    assert_eq!((limit_flags(&sh), i_lim(&sh)), (flag::RAIL, 0));
+    // the rail halfway into the band: the fold eases to 6 counts per vcount
+    let mut band = frame(2000, BIAS);
+    band.vbus_raw = vbus_raw(RAIL_FLOOR + 100);
+    for _ in 0..200 * DECIM_MED as u32 {
+        k.on_scan(band, &sh);
     }
-    sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
-    for _ in 0..2000 {
-        k.on_scan(sagged, &sh);
-    }
-    assert_eq!(k.faults.mask(), faults::BIT_UNDER_VOLT, "sag re-latches");
-    sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
-    for _ in 0..400 {
+    let v = sh.table.with(|t| t.telemetry.estimates.vbus_counts) as i32;
+    let want = (v - RAIL_FLOOR as i32) * 6;
+    assert_eq!(limit_flags(&sh), flag::RAIL);
+    assert!(
+        (want - 1..=want).contains(&(i_lim(&sh) as i32)),
+        "i_lim={} vbus={v}",
+        i_lim(&sh)
+    );
+    // recovered: over the band the cap binds again, with no ack between
+    for _ in 0..400 * DECIM_MED as u32 {
         k.on_scan(frame(2000, BIAS), &sh);
     }
-    sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
-    for _ in 0..2000 {
-        k.on_scan(frame(2000, BIAS), &sh);
-    }
-    assert_eq!(k.faults.mask(), 0, "recovered rail re-latched undervolt");
+    assert_eq!(k.faults.mask(), 0);
+    assert_eq!((limit_flags(&sh), i_lim(&sh)), (0, 1200));
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     // EWMA truncation tail: settles within 1 count of the rail
     let v = sh.table.with(|t| t.telemetry.estimates.vbus_counts) as i32;
     assert!((v - 3000).abs() <= 1, "vbus_counts={v}");
+}
+
+/// The fold's floor is the board's (`KernelTiming::rail_floor_counts`):
+/// the same rail and the same table fold the current band over each
+/// board's own floor, and CONFIG holds no floor of its own.
+#[test]
+fn the_rail_fold_floor_is_the_boards() {
+    let rail = RAIL_FLOOR + 150;
+    let i_lim_over = |floor: u16| {
+        let sh = Shared::new();
+        seed(&sh);
+        sh.table.with_mut(|t| {
+            t.control.lifecycle.torque_enable = true;
+            t.control.lifecycle.mode = Mode::OpenLoop;
+            t.control.lifecycle.goal_duty = 8192;
+        });
+        let mut k = Kernel::new(
+            FakeIo {
+                sensors: FakeSensors,
+                motor: FakeMotor { last: None },
+            },
+            KernelTiming {
+                rail_floor_counts: floor,
+                ..TIMING
+            },
+        );
+        let mut f = frame(2000, BIAS);
+        f.vbus_raw = vbus_raw(rail);
+        for _ in 0..400 * DECIM_MED as u32 {
+            k.on_scan(f, &sh);
+        }
+        let (i_lim, v) = sh.table.with(|t| {
+            let e = &t.telemetry.estimates;
+            (e.i_lim_counts as i32, e.vbus_counts as i32)
+        });
+        assert_eq!(k.faults.mask(), 0);
+        (i_lim, (v - floor as i32) * 6)
+    };
+    let (rig, rig_want) = i_lim_over(RAIL_FLOOR);
+    let (higher, higher_want) = i_lim_over(RAIL_FLOOR + 100);
+    assert!((rig_want - 1..=rig_want).contains(&rig), "{rig} {rig_want}");
+    assert!(
+        (higher_want - 1..=higher_want).contains(&higher),
+        "{higher} {higher_want}"
+    );
+    assert!(higher_want < rig_want && higher < rig);
+    // and a floor under the rail by more than the band folds nothing
+    assert_eq!(i_lim_over(RAIL_FLOOR - 100).0, 1200);
 }
 
 #[test]
@@ -2225,7 +2280,7 @@ fn window_rig(goal: i16, g: u16) -> Shared {
 /// The window term the kernel's take and rail put on a `ticks` width, Q16
 /// counts.
 fn window_term(k: &Kernel<FakeIo>, ticks: u32) -> u32 {
-    let v = k.cmd.vbus_counts.max(k.cfg.thermal.v_undervolt_counts);
+    let v = k.cmd.vbus_counts.max(k.cfg.rail_floor_counts);
     let mut w = window::WindowTerm::default();
     w.set_rail(k.cfg.g_arr, v, ARR);
     w.q16(ticks)
@@ -2362,7 +2417,7 @@ fn seed_estimate(sh: &Shared) {
         t.control.lifecycle.goal_duty = 8000;
         // the hold sits over the continuous rating: the press is not under
         // test
-        t.config.limits.i_cont_counts = 0;
+        t.config.limits.yield_current_counts = 0;
     });
 }
 
@@ -3220,7 +3275,7 @@ fn a_draining_current_is_never_learned_as_zero() {
         t.control.lifecycle.goal_duty = i16::MAX;
         // the drive sits over the continuous rating: the press is not
         // under test
-        t.config.limits.i_cont_counts = 0;
+        t.config.limits.yield_current_counts = 0;
     });
     let mut k = kernel();
     // the slew up passes brake troughs at the zero; at full duty there is
@@ -4504,12 +4559,12 @@ fn loaded_hold(sh: &Shared, load_cps: i32) -> (Kernel<FakeIo>, Plant) {
 
 /// The plant of [`loaded_hold`] once its shaft has static friction past the
 /// load's own and a goal where it stuck, 0.5 s on: the press fold stays out
-/// of the way (the gravity arm's hold with `i_cont` at the cap).
+/// of the way (the gravity arm's hold with `yield_current` at the cap).
 fn stuck_loaded_hold(sh: &Shared) -> (Kernel<FakeIo>, Plant) {
     let (mut k, mut plant) = loaded_hold(sh, PLANT_LOAD_CPS);
     plant.stick_cps = 6 * PLANT_COULOMB_CPS as i32;
     write_config(sh, |t| {
-        t.config.limits.i_cont_counts = t.config.limits.current_limit_counts;
+        t.config.limits.yield_current_counts = t.config.limits.current_limit_counts;
     });
     sh.table
         .with_mut(|t| t.control.lifecycle.goal_position = plant.pos());
@@ -4791,7 +4846,7 @@ fn hard_wall_stall_yields() {
     plant.frozen = true;
     // The live observer first books the wall current as tau_d, so the
     // wind-up is integrator-paced (~230 ms to the full limit); the press
-    // verdict then folds i_lim to i_cont and the fold holds while the
+    // verdict then folds i_lim to yield_current and the fold holds while the
     // held current sits at it. The observer's settle makes any
     // single-phase pin flaky - assert the run's invariants instead.
     let mut saw_full = false;
@@ -6896,7 +6951,7 @@ fn unset_rating_and_goal_follow_a_committed_cap_change() {
     let sh = Shared::new();
     seed(&sh);
     sh.table.with_mut(|t| {
-        t.config.limits.i_cont_counts = 0;
+        t.config.limits.yield_current_counts = 0;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_current = 0;
     });
@@ -6906,7 +6961,7 @@ fn unset_rating_and_goal_follow_a_committed_cap_change() {
         for _ in 0..2 * DECIM_MED as u32 * DECIM_SLOW as u32 {
             k.on_scan(frame(2000, BIAS), &sh);
         }
-        assert_eq!(sh.table.with(|t| t.config.limits.i_cont_counts), 0);
+        assert_eq!(sh.table.with(|t| t.config.limits.yield_current_counts), 0);
         assert_eq!(sh.table.with(|t| t.telemetry.estimates.i_lim_counts), cap);
         assert_eq!(limit_flags(&sh), 0);
     }
@@ -7040,7 +7095,7 @@ fn unset_limits_never_reach_a_closed_tick() {
                     "{case:?} tick {n}"
                 );
             }
-            assert_eq!(k.faults.code(), faults::CODE_DATA, "{case:?}");
+            assert_eq!(k.faults.code(), faults::CODE_CONFIG, "{case:?}");
             let flags = sh.table.with(|t| t.telemetry.limits.limit_flags);
             assert_ne!(flags & limits::flag::UNSET, 0, "{case:?}");
         }

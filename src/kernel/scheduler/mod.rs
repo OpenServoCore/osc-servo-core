@@ -55,6 +55,11 @@ pub struct KernelTiming {
     /// Board data: the shunt amplifier's settle gain by drive width
     /// (`window::i_from_frame`).
     pub i_settle_gain: window::SettleGain,
+    /// Board data: the lowest rail the board reads, in the rail estimate's
+    /// vcounts: under it the chip's supply, the ADC's reference, leaves
+    /// regulation and the reading stops falling. The rail fold reaches zero here, and the voltage
+    /// math and the supply reciprocal floor the rail at it.
+    pub rail_floor_counts: u16,
     /// The brush term's bound on a half's current deviation, `sum_i` units:
     /// `bemf::BRUSH_DEV_MA` through the board's sense chain
     /// (`bemf::brush_dev_max`), within `bemf::brush_dev_max_fits`.
@@ -75,8 +80,7 @@ pub struct KernelTiming {
 /// is read once per period; CONFIG and CALIB only into `cfg`, between
 /// commits (`Shared::config_seq`). The kernel is the sole writer of TELEMETRY
 /// tick (its frame and `sample_tick` excepted: the ADC DMA and the tick ISR
-/// land them ahead of the kernel), estimates, refs, mode and limits (`data_flags`
-/// excepted: boot and dispatch write it, the kernel reads) and the
+/// land them ahead of the kernel), estimates, refs, mode and limits, and the
 /// `fault_flags` byte; TELEMETRY-EXT `health` belongs to the chip side.
 pub struct Kernel<I: ControlIo, T: TelStream = ()> {
     pub io: I,
@@ -144,10 +148,12 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
         #[cfg(not(feature = "experiment"))]
         self.medium.r_hat(&self.cfg, shared, &mut self.cmd);
         let p = shared.table.region_ptr();
-        // SAFETY: sole-telemetry-writer contract (type doc); volatile store.
+        // SAFETY: sole-telemetry-writer contract (type doc); volatile stores.
         unsafe {
             (&raw mut (*p).telemetry_ext.limits_ext.window_v_floor_q15)
                 .write_volatile(self.cfg.v_floor_q15);
+            #[cfg(not(feature = "experiment"))]
+            (&raw mut (*p).telemetry.mode.refused_modes).write_volatile(self.cfg.belt);
         }
     }
 

@@ -2,8 +2,8 @@
 //! inputs (`SPAN_START..SPAN_END`), block for block as the table lays it
 //! out, then what the kernel derives from it. The consumers take the blocks
 //! as stored, so taking a configuration is one word copy of the span; the
-//! window floors come from read-only board facts and are derived once, at
-//! the first tick.
+//! window floors and the rail floor come from read-only board facts and are
+//! derived once, at the first tick.
 
 use super::KernelTiming;
 use super::phases::loops::limits;
@@ -36,6 +36,16 @@ pub mod belt {
     /// An unset current cap or speed ceiling: every closed mode clamps
     /// against both.
     pub const LIMITS_UNSET: u8 = bit(Mode::Current) | KE_UNSET;
+
+    /// The belt on the constants a loop would run on, as the table holds
+    /// them: both Ke, the current cap and the speed ceiling. A host that
+    /// models the servo derives `refused_modes` through this.
+    #[inline(always)]
+    pub const fn of(recip_ke_q: u16, ke_vpc_q: u16, cap: u16, ceiling: u16) -> u8 {
+        let ke_unset = recip_ke_q == 0 || ke_vpc_q == 0;
+        let limits_unset = cap == 0 || ceiling == 0;
+        (ke_unset as u8 * KE_UNSET) | (limits_unset as u8 * LIMITS_UNSET)
+    }
 
     /// Whether `belt` refuses `mode`: one shift, no mode match. The
     /// experiment image runs OpenLoop alone and refuses nothing.
@@ -80,6 +90,8 @@ pub struct KernelConfig {
     pub ol_floor_q15: u16,
     /// `v_floor_ticks` as a duty, published as `window_v_floor_q15`.
     pub v_floor_q15: u16,
+    /// `KernelTiming::rail_floor_counts`.
+    pub rail_floor_counts: u16,
     /// The take's choice of the resistance the current loop commands
     /// through on a tick with no reading, Q.12 vcounts per ccount:
     /// `motor.r_q12` as stored, or the loop's own `i_kp_q88` where the
@@ -153,6 +165,7 @@ impl KernelConfig {
             v_floor_ticks: 0,
             ol_floor_q15: 0,
             v_floor_q15: 0,
+            rail_floor_counts: 0,
             r_loop_q12: 0,
             therm: ThermCfg::default(),
             brush_rc_q12: 0,
@@ -162,9 +175,11 @@ impl KernelConfig {
         }
     }
 
-    /// The window floors. Every input is a read-only board fact
-    /// (`floor_inputs_are_read_only`), so the first tick derives them once.
+    /// The window floors and the rail floor. Every input is a read-only
+    /// board fact (`floor_inputs_are_read_only`), so the first tick derives
+    /// them once.
     pub(super) fn load_floors(&mut self, shared: &Shared, timing: &KernelTiming) {
+        self.rail_floor_counts = timing.rail_floor_counts;
         let p = shared.table.region_ptr();
         // SAFETY: raw-pointer volatile reads of aligned repr(C) fields in the
         // static table, no `&T` formed (single-writer contract on `Kernel`).
@@ -203,9 +218,10 @@ impl KernelConfig {
         self.pos_soft = self.pos_soft.or_stops(&self.pos_phys);
         let lp = &mut self.loop_position;
         let lim = &mut self.limits;
-        let ke_unset = self.motor.recip_ke_q == 0 || self.motor.ke_vpc_q == 0;
-        let limits_unset = lim.current_limit_counts == 0 || lp.speed_ceiling_cps == 0;
-        self.belt = (ke_unset as u8 * belt::KE_UNSET) | (limits_unset as u8 * belt::LIMITS_UNSET);
+        let m = &self.motor;
+        let (cap, ceiling) = (lim.current_limit_counts, lp.speed_ceiling_cps);
+        self.belt = belt::of(m.recip_ke_q, m.ke_vpc_q, cap, ceiling);
+        let limits_unset = cap == 0 || ceiling == 0;
         self.unset_flag = limits_unset as u8 * limits::flag::UNSET;
         // Resolved here, so the tick tests nothing. While a limit is unset
         // the belt refuses every closed mode at the CONTROL ahead of any
@@ -247,7 +263,7 @@ impl KernelConfig {
         };
         // Finish the estimate's stores before the log calls, so its
         // inputs need not spill across them. The table keeps the host's 0.
-        self.limits.i_cont_counts = limits::i_cont_or_cap(&self.limits);
+        self.limits.yield_current_counts = limits::yield_current_or_cap(&self.limits);
         self.tau_shift = limits::tau_shift(self.limits.thermal_tau_s);
         self.tau2_shift = limits::tau_shift(tau2_s);
     }
