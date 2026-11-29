@@ -13,7 +13,7 @@ use crate::regions::burst::state as burst_state;
 use crate::regions::hooks::ControlTableHooks;
 use crate::regions::{
     CALIB_BASE_ADDR, CALIB_REGION_SIZE, CONFIG_BASE_ADDR, CONFIG_REGION_SIZE, PROFILE_BASE_ADDR,
-    PROFILE_REGION_SIZE,
+    PROFILE_REGION_SIZE, SAVED_END, SAVED_START,
 };
 use crate::tel::{Chunk, Chunks};
 use crate::traits::{Dispatch, Dispatched, GATHER_MAX, Reboot, Reply, Request, RequestCtx, Status};
@@ -194,21 +194,23 @@ impl Dispatch for Dispatcher<'_> {
 impl Dispatcher<'_> {
     /// The row a `tel_count` write arms with: none while a shunt burst is
     /// ARMED or CAPTURING, or its arm is committed and the kernel has not
-    /// judged it yet (IDLE with `arm` at 1: the kernel judges at its next
+    /// judged it yet (IDLE with `burst_arm` at 1: the kernel judges at its next
     /// tick, which can land before this arm's lend), so the arm parks and
     /// the write still acks. DONE holds nothing: the capture is over.
     fn tel_chunks(&self) -> Chunks {
-        self.shared.table.with(|t| match t.burst.window.state {
-            burst_state::ARMED | burst_state::CAPTURING => Chunks::NONE,
-            burst_state::IDLE if t.control.burst.arm == 1 => Chunks::NONE,
-            _ => {
-                let c = &t.control.tel;
-                Chunks::two(
-                    Chunk::new(c.chunk0_addr, c.chunk0_len),
-                    Chunk::new(c.chunk1_addr, c.chunk1_len),
-                )
-            }
-        })
+        self.shared
+            .table
+            .with(|t| match t.burst.window.burst_state {
+                burst_state::ARMED | burst_state::CAPTURING => Chunks::NONE,
+                burst_state::IDLE if t.control.burst.burst_arm == 1 => Chunks::NONE,
+                _ => {
+                    let c = &t.control.tel;
+                    Chunks::two(
+                        Chunk::new(c.tel_chunk0_addr, c.tel_chunk0_len),
+                        Chunk::new(c.tel_chunk1_addr, c.tel_chunk1_len),
+                    )
+                }
+            })
     }
 
     fn send<R: Reply>(reply: &mut R, status: Status<'_>) {
@@ -257,16 +259,10 @@ impl Dispatcher<'_> {
     /// it); a position table STORE or COMMIT marks it at its run
     /// (`pos_lut_after_commit`).
     fn mark_unsaved_if_persistent(&self, addr: u16, len: u16) {
-        const CALIB_END: u16 = CALIB_BASE_ADDR + CALIB_REGION_SIZE;
-        const PROFILE_END: u16 = PROFILE_BASE_ADDR + PROFILE_REGION_SIZE;
-        // CONFIG starts at 0 and CALIB follows it, so "before CALIB's end"
-        // is their whole intersect test.
-        const _: () = assert!(
-            CONFIG_BASE_ADDR == 0 && CALIB_BASE_ADDR == CONFIG_BASE_ADDR + CONFIG_REGION_SIZE
-        );
+        // CONFIG, CALIB and PROFILE are adjacent (`regions::SAVED_START`),
+        // so one range is their whole intersect test.
         let end = addr.saturating_add(len);
-        let hits = addr < CALIB_END || (addr < PROFILE_END && end > PROFILE_BASE_ADDR);
-        if hits {
+        if addr < SAVED_END && end > SAVED_START {
             self.shared
                 .table
                 .with_mut(|t| t.telemetry.common.status_flags |= STATUS_FLAG_UNSAVED);
@@ -295,7 +291,7 @@ impl Dispatcher<'_> {
         // front, 4-aligned: the TX engine copies them with one word load.
         let data = RegisterFile::read(
             &self.shared.table,
-            crate::regions::config::addr::common::MODEL_NUMBER,
+            crate::regions::identity::addr::common::MODEL_NUMBER,
             4,
         )
         .unwrap_or(&[]);
