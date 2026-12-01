@@ -152,7 +152,7 @@ pub(in crate::kernel) struct Medium {
     pub(in crate::kernel) i_band: IBand,
     /// The composed magnitude `i_band` was built from (`limits::Fold::lim`).
     i_lim: u16,
-    limit_flags: u8,
+    limit_flags: loops::limits::LimitFlags,
     pub(in crate::kernel) vbus: VbusEst,
     pub(in crate::kernel) thermal: WindingTherm,
     /// The winding resistance at the estimate's temperature, as published
@@ -212,7 +212,7 @@ impl Medium {
             limits: LimitState::new(),
             i_band: IBand { lo: 0, hi: 0 },
             i_lim: 0,
-            limit_flags: 0,
+            limit_flags: loops::limits::LimitFlags::empty(),
             vbus: VbusEst::new(timing.vbus_scale_q15),
             thermal: WindingTherm::new(),
             r_hat_q12: 0,

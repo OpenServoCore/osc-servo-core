@@ -313,7 +313,8 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
     #[inline(never)]
     #[rustc_align(4)]
     fn sensor_lost(&mut self, shared: &Shared) {
-        self.faults.raise(faults::BIT_SENSOR, faults::CODE_SENSOR);
+        self.faults
+            .raise(faults::FaultFlags::SENSOR, faults::FaultCode::Sensor);
         let (_sensors, motor) = self.io.parts();
         motor.write(MotorCmd::Disabled);
         self.fast.book_off();

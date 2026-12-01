@@ -1,4 +1,4 @@
-//! Config persistence (osc-native sec 9.4/sec 9.5): the saved-image codec, the
+//! Config persistence (protocol sec 8.4/sec 8.5): the saved-image codec, the
 //! boot-time A/B pick + overlay, and the [`ConfigStore`] port the chip's
 //! flash provider (or the sim's RAM fake) implements.
 //!
@@ -32,8 +32,8 @@
 //! too, under `CALIB_DEFAULTS`; a table lost that way is the host's check
 //! against its set to name.
 
-use control_table::{RegisterFile, RegisterMap};
-use osc_protocol::crc::{osc_crc, osc_crc_continue};
+use control_table::RegisterFile;
+use osc_protocol::crc::{checksum as osc_crc, update as osc_crc_continue};
 
 use crate::data_state::ImageState;
 use crate::pos_lut::{self, INTERVALS, state};
@@ -61,11 +61,11 @@ pub const CALIB_IMAGE_MAGIC: u8 = b'K';
 /// [`IMAGE_VERSION`].
 pub const CALIB_IMAGE_VERSION: u8 = 9;
 
-/// Store failure (erase/program/verify); dispatch answers `hardware` (sec 5.3).
+/// Store failure (erase/program/verify); dispatch answers `hardware` (protocol sec 4.3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StoreError;
 
-/// sec 9.4 persistence port. Both methods are cold and blocking: on flash,
+/// protocol sec 8.4 persistence port. Both methods are cold and blocking: on flash,
 /// `save` stalls the caller for the erase + program time (ms-scale) -- the
 /// torque gate in dispatch is what makes that stall safe.
 pub trait ConfigStore: Sync {
@@ -78,7 +78,7 @@ pub trait ConfigStore: Sync {
         calib: &[u8; CALIB_LEN],
         lut: &[i16; INTERVALS],
     ) -> Result<(), StoreError>;
-    /// FACTORY (sec 9.5): invalidate every slot -- the erased store IS the
+    /// FACTORY (protocol sec 8.5): invalidate every slot -- the erased store IS the
     /// factory state; the follow-up reboot re-seeds board defaults.
     fn wipe(&self) -> Result<(), StoreError>;
 }
@@ -198,26 +198,12 @@ impl<'a> Image<'a> {
         img.fields_allowed().then_some(img)
     }
 
-    /// Every enum/bool rule whose field lies in a persisted region must hold
-    /// an allowed byte. Driven by the table's generated rule data, so new
-    /// enum fields are covered without touching this code.
+    /// Every `bool` and enum field in a persisted region must hold one of
+    /// its values. The table's own check runs, so new enum fields are
+    /// covered without touching this code.
     fn fields_allowed(&self) -> bool {
-        <ControlTableCell as RegisterMap>::ALLOWED_RULES
-            .iter()
-            .all(|r| match self.persisted_byte(r.addr) {
-                Some(b) => r.allowed.contains(&b),
-                None => true,
-            })
-    }
-
-    fn persisted_byte(&self, addr: u16) -> Option<u8> {
-        if (CONFIG_BASE_ADDR..CONFIG_BASE_ADDR + CONFIG_REGION_SIZE).contains(&addr) {
-            Some(self.config[(addr - CONFIG_BASE_ADDR) as usize])
-        } else if (PROFILE_BASE_ADDR..PROFILE_BASE_ADDR + PROFILE_REGION_SIZE).contains(&addr) {
-            Some(self.profile[(addr - PROFILE_BASE_ADDR) as usize])
-        } else {
-            None
-        }
+        ControlTableCell::check_values(CONFIG_BASE_ADDR, self.config).is_ok()
+            && ControlTableCell::check_values(PROFILE_BASE_ADDR, self.profile).is_ok()
     }
 }
 
@@ -298,18 +284,7 @@ impl<'a> CalibImage<'a> {
     }
 
     fn fields_allowed(&self) -> bool {
-        <ControlTableCell as RegisterMap>::ALLOWED_RULES
-            .iter()
-            .all(|r| match self.persisted_byte(r.addr) {
-                Some(b) => r.allowed.contains(&b),
-                None => true,
-            })
-    }
-
-    fn persisted_byte(&self, addr: u16) -> Option<u8> {
-        (CALIB_BASE_ADDR..CALIB_BASE_ADDR + CALIB_REGION_SIZE)
-            .contains(&addr)
-            .then(|| self.calib[(addr - CALIB_BASE_ADDR) as usize])
+        ControlTableCell::check_values(CALIB_BASE_ADDR, self.calib).is_ok()
     }
 }
 
@@ -427,11 +402,12 @@ pub fn boot_overlay_calib(shared: &Shared, slot_a: &[u8], slot_b: &[u8]) -> Boot
             let raw_min = shared.table.get(pot::RAW_MIN);
             let raw_max = shared.table.get(pot::RAW_MAX);
             let live = shared.with_pos_lut_mut(|k| {
-                let points = img.lut_points.as_chunks::<2>().0;
-                pos_lut::store_points(k, points.iter().map(|&b| i16::from_le_bytes(b)));
+                for (d, &b) in k.iter_mut().zip(img.lut_points.as_chunks::<2>().0) {
+                    *d = i16::from_le_bytes(b);
+                }
                 let live = pos_lut::verdict(k, raw_min, raw_max) == state::LIVE;
                 if !live {
-                    pos_lut::store_points(k, core::iter::repeat(0));
+                    k.fill(0);
                 }
                 live
             });
@@ -467,10 +443,12 @@ pub(crate) fn rebooted(shared: &Shared) -> Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::protection_seed;
     use crate::regions::config::addr;
     use crate::test_support::TEST_PROTECTION;
     use crate::test_support::WholeTable;
-    use crate::{ConfigDefaults, ProtectionSeed, SeedIdentity};
+    use crate::{ConfigDefaults, SeedIdentity};
+    use osc_servo_abi::units::{DividerTap, ShuntChain};
 
     /// A plausible table snapshot: pattern data in rule-free fields, valid
     /// (zero) bytes in every enum/bool field.
@@ -540,7 +518,19 @@ mod tests {
                 id: 1,
                 ..Default::default()
             },
-            &ProtectionSeed::from_chain(&TEST_PROTECTION, 33, 15_000, 3300, 20_000, 10_000),
+            &protection_seed(
+                &TEST_PROTECTION,
+                &ShuntChain {
+                    shunt_r_mohm: 33,
+                    gain_milli: 15_000,
+                    vdd_mv: 3300,
+                },
+                &DividerTap {
+                    top_ohm: 20_000,
+                    bot_ohm: 10_000,
+                    vdd_mv: 3300,
+                },
+            ),
         );
     }
 
@@ -657,6 +647,7 @@ mod tests {
         config[c(addr::limits::STALL_RESPONSE)] = 0;
         config[c(addr::limits::DRIVE_POLARITY)] = 1;
         config[c(addr::limits::OPENLOOP_ZERO_BRAKE)] = 0;
+        config[c(addr::common::BAUD_RATE_IDX)] = crate::BaudRate::B1000000.as_idx();
         let mut img = [0u8; IMAGE_LEN];
         assemble(&mut img, 1, &config, &profile);
         let before = table.with_table(|t| t.identity.common);
@@ -909,7 +900,7 @@ mod tests {
         let sh = seeded_servo();
         let table = &sh.table;
         table.seed_calib_sense(
-            &crate::regions::calib::CalibSense {
+            &crate::CalibSense {
                 shunt_r_mohm: 0,
                 shunt_gain_milli: 0,
                 vmotor_div_top_ohm: 0,
@@ -919,7 +910,7 @@ mod tests {
                 i_window_min_ticks: 0,
                 v_window_min_ticks: 0,
             },
-            &crate::regions::calib::CalibSenseExt {
+            &crate::CalibSenseExt {
                 vbus_div_top_ohm: 0,
                 vbus_div_bot_ohm: 0,
                 ntc_pullup_ohm: 0,

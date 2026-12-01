@@ -32,7 +32,7 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
             slow_due: self.phase == phase::SLOW && self.medium.slow_periods + 1 >= DECIM_SLOW,
             slow_finish: self.phase == phase::SLOW && self.medium.slow_periods == 0,
             regime: match self.cmd.drive {
-                _ if self.faults.mask() != 0 => Regime::Open,
+                _ if !self.faults.mask().is_empty() => Regime::Open,
                 fast::Drive::Closed { .. } => Regime::Closed,
                 fast::Drive::OpenLoop { .. } => Regime::OpenLoop,
                 fast::Drive::Off | fast::Drive::Brake => Regime::Open,
@@ -53,7 +53,7 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
             slow_due: false,
             slow_finish: false,
             regime: match self.cmd.drive {
-                _ if self.faults.mask() != 0 => Regime::Open,
+                _ if !self.faults.mask().is_empty() => Regime::Open,
                 fast::Drive::OpenLoop { .. } => Regime::OpenLoop,
                 fast::Drive::Off => Regime::Open,
             },

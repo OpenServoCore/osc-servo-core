@@ -6,13 +6,14 @@
 #![allow(clippy::manual_clamp)]
 
 pub mod adc;
+pub mod board;
 pub mod budget;
 pub mod data_state;
 pub mod debug;
 pub mod estimator;
 pub mod kernel;
 
-/// Firmware version stamped into the identity block (protocol sec 5.4): this
+/// Firmware version stamped into the identity block: this
 /// crate's Cargo version packed 5.5.6, the number the bootloader reports too.
 pub const FIRMWARE_VERSION: u16 = osc_servo_abi::version::pack_version(
     parse_decimal(env!("CARGO_PKG_VERSION_MAJOR")),
@@ -27,7 +28,7 @@ const _: () = assert!(
     "Cargo version exceeds the 5.5.6 packing"
 );
 
-// The abi's block constants name this layout (protocol sec 5.4).
+// The abi's block constants name this layout.
 const _: () = assert!(
     parse_decimal(env!("CARGO_PKG_VERSION_MAJOR")) == osc_servo_abi::table::LAYOUT_MAJOR
         && parse_decimal(env!("CARGO_PKG_VERSION_MINOR")) == osc_servo_abi::table::LAYOUT_MINOR,
@@ -59,25 +60,35 @@ pub mod tel;
 mod test_support;
 pub mod traits;
 
-pub use control_table::{Error, StagedWrites, ValidationKind};
+pub use board::{Characterization, ProtectionDefaults};
+pub use control_table::{Error, ValidationKind};
 pub use data_state::ImageState;
 pub use identity::SeedIdentity;
 pub use kernel::{Kernel, KernelTiming};
+pub use osc_servo_abi::baud::BaudRate;
+pub use osc_servo_abi::table::seed::{
+    CalibBoard, CalibSense, CalibSenseExt, ConfigDefaults, ProtectionSeed,
+};
 pub use persist::{ConfigStore, StoreError};
-pub use regions::config::{BaudRate, ConfigDefaults, ProtectionDefaults, ProtectionSeed};
-pub use regions::{
-    CalibBoard, CalibCharacterization, CalibKinematics, CalibMotor, CalibPot, CalibRegs,
-    CalibSense, CalibSenseExt, CalibThermal, Characterization, ConfigCommon, ConfigFaultCfg,
-    ConfigFusion, ConfigLimits, ConfigLoopCurrent, ConfigLoopPosition, ConfigLoopVelocity,
-    ConfigPosPhys, ConfigPosSoft, ConfigRegs, ConfigThermal, ControlLifecycle, ControlRegs,
-    ControlTable, ControlTableCell, IdentityCommon, IdentityRegs, Mode, NtcSite, StallResponse,
+pub use regions::calib::{
+    CalibCharacterization, CalibKinematics, CalibMotor, CalibPot, CalibRegs, CalibThermal,
+};
+pub use regions::config::{
+    ConfigCommon, ConfigFaultCfg, ConfigFusion, ConfigLimits, ConfigLoopCurrent,
+    ConfigLoopPosition, ConfigLoopVelocity, ConfigPosPhys, ConfigPosSoft, ConfigRegs,
+    ConfigThermal,
+};
+pub use regions::control::{ControlLifecycle, ControlRegs};
+pub use regions::identity::{IdentityCommon, IdentityRegs};
+pub use regions::telemetry::{
     TelemetryCommon, TelemetryEstimates, TelemetryHealth, TelemetryRefs, TelemetryRegs,
     TelemetryState, TelemetryTick,
 };
+pub use regions::{ControlTable, ControlTableCell, Mode, NtcSite, StallResponse};
 pub use sensor_frame::{Frame, SensorFrame};
-pub use services::bus::{Dispatcher, Session};
+pub use services::bus::{Dispatcher, STAGE_BYTES, STAGE_WRITES, Session, StagedWrites};
 pub use shared::Shared;
 pub use traits::{
-    Capabilities, ControlIo, Dispatch, Dispatched, Motor, MotorCmd, Payload, Reboot, Reply,
-    Request, RequestCtx, SendError, Sensors, Status, TelStream,
+    ControlIo, Dispatch, Dispatched, Motor, MotorCmd, Payload, Reboot, Reply, Request, RequestCtx,
+    SendError, Sensors, Status, TelStream,
 };

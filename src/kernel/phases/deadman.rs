@@ -68,7 +68,7 @@ impl Deadman {
                 self.ticks -= DECIM_MED as u16;
             } else {
                 self.ticks = 0;
-                faults.raise(faults::BIT_DEADMAN, faults::CODE_DEADMAN);
+                faults.raise(faults::FaultFlags::DEADMAN, faults::FaultCode::Deadman);
             }
         }
     }

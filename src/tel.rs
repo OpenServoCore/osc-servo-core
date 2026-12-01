@@ -1,13 +1,13 @@
 //! TEL stream fit: the bounded burst of osc-native status frames (result =
-//! `Stream`, protocol sec 5.6) a servo emits on the main bus after a
+//! `Stream`, protocol sec 4.4) a servo emits on the main bus after a
 //! committed nonzero `tel_count` write, at [`BAUD`] only, sized to the
 //! kernel's tick. The payload layout is `osc_protocol::tel`'s.
 
 pub use osc_protocol::tel::{CHUNKS_MAX, Chunk, Chunks};
-use osc_protocol::wire::{self, LAW_BREAK_BIT_TIMES};
+use osc_protocol::wire::{self, BREAK_BIT_TIMES};
 pub use osc_servo_abi::tel::{BAUD, ROW_BYTES_MAX, RowCheck, STREAM_SAMPLES_MAX};
 
-pub const STREAM_HDR: usize = wire::STREAM_HDR;
+pub const STREAM_HDR: usize = osc_protocol::tel::STREAM_HEAD_LEN;
 
 /// Ticks of a batch a frame leaves its TX lane besides its wire time: the
 /// lane breaks on one tick, arms on the next, and sees the frame end on a
@@ -19,8 +19,8 @@ pub const LANE_TICKS: usize = 2;
 pub const fn frame_fits(row: usize) -> bool {
     let tick_bits = BAUD.as_hz() / crate::kernel::TICK_HZ;
     let bits = (STREAM_SAMPLES_MAX - LANE_TICKS) as u32 * tick_bits;
-    let chars = (bits.saturating_sub(LAW_BREAK_BIT_TIMES) / wire::CHAR_BIT_TIMES) as usize;
-    // ID, LEN, INST and CRC around the payload (sec 3.1).
+    let chars = (bits.saturating_sub(BREAK_BIT_TIMES) / wire::CHAR_BIT_TIMES) as usize;
+    // ID, LEN, INST and CRC around the payload (protocol sec 3.1).
     let framing = wire::footprint(wire::len_for(0)) - 1;
     framing + STREAM_HDR + STREAM_SAMPLES_MAX * row <= chars
 }

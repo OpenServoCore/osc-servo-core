@@ -1,8 +1,14 @@
-use control_table::StagedWrites;
-
 use crate::{ControlTableCell, Shared};
 
 use super::dispatch::{Dispatcher, PendingWrite};
+
+/// Payload bytes the staging buffer holds across a HOLD sequence.
+pub const STAGE_BYTES: usize = 128;
+/// Writes the staging buffer holds across a HOLD sequence.
+pub const STAGE_WRITES: usize = 16;
+
+/// The control table's staging buffer at the firmware's caps.
+pub type StagedWrites = control_table::StagedWrites<ControlTableCell, STAGE_BYTES, STAGE_WRITES>;
 
 /// Per-servo dispatch session: owns the HOLD-write staging buffer that spans
 /// a WRITE+HOLD ... COMMIT sequence, plus the pending-write slot (the one write
@@ -10,7 +16,7 @@ use super::dispatch::{Dispatcher, PendingWrite};
 /// [`Dispatcher`], which the bus rebuilds each wake. The bus driver holds one
 /// and asks it for a [`Dispatcher`] each time it has a decoded request to run.
 pub struct Session {
-    staged: StagedWrites<ControlTableCell>,
+    staged: StagedWrites,
     pending: Option<PendingWrite>,
 }
 

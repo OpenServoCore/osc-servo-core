@@ -11,7 +11,7 @@ use crate::kernel::phases::loops::faults::FaultLatch;
 pub use osc_servo_abi::TICK_HZ;
 
 /// FAST -> MEDIUM decimation: MED_HZ = tick_hz / DECIM_MED (2 kHz at 20 kHz).
-pub const DECIM_MED: u8 = 10;
+pub use osc_servo_abi::MEDIUM_PERIOD_TICKS as DECIM_MED;
 const _: () = assert!(
     phase::PUBLISH < phase::SPARE_A && phase::SPARE_A < phase::SPEED && phase::SPEED < DECIM_MED
 );

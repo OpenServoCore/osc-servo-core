@@ -96,7 +96,7 @@ impl Medium {
     /// too, so an ack over the cutoff never drives.
     pub(super) fn cutoff(&self, cfg: &KernelConfig, faults: &mut FaultLatch) {
         if self.thermal.t_cc() >= cfg.thermal.cutoff_cc {
-            faults.raise(faults::BIT_OVER_TEMP, faults::CODE_OVER_TEMP);
+            faults.raise(faults::FaultFlags::OVER_TEMP, faults::FaultCode::OverTemp);
         }
     }
 }

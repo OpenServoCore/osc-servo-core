@@ -8,12 +8,12 @@
 mod control;
 mod services;
 
-pub use control::{Capabilities, ControlIo, Motor, MotorCmd, Sensors, TelStream};
+pub use control::{ControlIo, Motor, MotorCmd, Sensors, TelStream};
 pub use services::{
     Dispatch, Dispatched, GATHER_MAX, Payload, Reboot, Reply, Request, RequestCtx, SendError,
     Status,
 };
 
 // Boundary types defined elsewhere that callers of the traits need in scope.
-pub use crate::regions::config::ConfigDefaults;
+pub use crate::ConfigDefaults;
 pub use crate::sensor_frame::SensorFrame;

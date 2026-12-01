@@ -4,10 +4,10 @@
 
 use crate::estimator::bias::{self, BiasTracker, Zero};
 use crate::estimator::{bemf, window};
-use crate::kernel::phases::loops::faults;
-use crate::kernel::phases::loops::limits::flag;
+use crate::kernel::phases::loops::limits::LimitFlags;
 use crate::kernel::{DECIM_MED, DECIM_SLOW, Kernel, KernelTiming, phase};
 use crate::regions::control::Mode;
+use crate::regions::telemetry::{FaultCode, FaultFlags, ThermFlags};
 use crate::test_support::WholeTable;
 use crate::traits::{ControlIo, Motor, MotorCmd, Sensors, TelStream};
 use crate::{ControlTable, SensorFrame, Shared, adc};
@@ -143,7 +143,7 @@ fn run_to(k: &mut Kernel<FakeIo, FakeTel>, sh: &Shared, f: SensorFrame, p: u8) {
     }
 }
 
-fn fault(k: &Kernel<FakeIo, FakeTel>) -> u8 {
+fn fault(k: &Kernel<FakeIo, FakeTel>) -> FaultFlags {
     k.faults.mask()
 }
 
@@ -183,8 +183,8 @@ fn openloop_duty_is_the_goal() {
     assert_eq!(k.duty_q15(), GOAL);
     sh.table.with_table(|t| {
         assert_eq!(t.telemetry.state.mode_active, Mode::OpenLoop as u8);
-        assert_eq!(t.telemetry.state.fault_code, faults::CODE_NONE);
-        assert_eq!(t.telemetry.common.fault_flags, 0);
+        assert_eq!(t.telemetry.state.fault_code, FaultCode::None);
+        assert_eq!(t.telemetry.common.fault_flags, FaultFlags::empty());
     });
     // the other way round, in the wiring's frame
     sh.table
@@ -224,18 +224,18 @@ fn the_trip_coasts_and_the_ack_rearms() {
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     for _ in 0..3 {
         k.on_scan(over, &sh);
-        assert_eq!(fault(&k), 0);
+        assert_eq!(fault(&k), FaultFlags::empty());
     }
     k.on_scan(over, &sh);
-    assert_eq!(fault(&k), faults::BIT_OVER_CURRENT);
+    assert_eq!(fault(&k), FaultFlags::OVER_CURRENT);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     for _ in 0..DECIM_MED {
         k.on_scan(over, &sh);
         assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     }
     sh.table.with_table(|t| {
-        assert_eq!(t.telemetry.common.fault_flags, faults::BIT_OVER_CURRENT);
-        assert_eq!(t.telemetry.state.fault_code, faults::CODE_OVER_CURRENT);
+        assert_eq!(t.telemetry.common.fault_flags, FaultFlags::OVER_CURRENT);
+        assert_eq!(t.telemetry.state.fault_code, FaultCode::OverCurrent);
         assert_eq!(t.telemetry.state.mode_active, Mode::OpenLoop as u8);
     });
     sh.table
@@ -244,16 +244,16 @@ fn the_trip_coasts_and_the_ack_rearms() {
     sh.table
         .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     run_to(&mut k, &sh, over, phase::CONTROL);
-    assert_eq!(fault(&k), faults::BIT_OVER_CURRENT);
+    assert_eq!(fault(&k), FaultFlags::OVER_CURRENT);
     k.on_scan(over, &sh);
-    assert_eq!(fault(&k), 0);
+    assert_eq!(fault(&k), FaultFlags::empty());
     // the ack lands after that tick's write; the next one drives
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     k.on_scan(over, &sh);
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     // the overcurrent persists: a fresh window re-latches
     scan(&mut k, &sh, over, 5);
-    assert_eq!(fault(&k), faults::BIT_OVER_CURRENT);
+    assert_eq!(fault(&k), FaultFlags::OVER_CURRENT);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
 }
 
@@ -261,7 +261,7 @@ fn the_trip_coasts_and_the_ack_rearms() {
 /// that tick's write, and the next write is off.
 fn lapses(k: &mut Kernel<FakeIo, FakeTel>, sh: &Shared, f: SensorFrame) {
     k.on_scan(f, sh);
-    assert_eq!(fault(k), faults::BIT_DEADMAN);
+    assert_eq!(fault(k), FaultFlags::DEADMAN);
     assert!(matches!(last_cmd(k), MotorCmd::Drive { .. }));
     k.on_scan(f, sh);
     assert!(matches!(last_cmd(k), MotorCmd::Disabled));
@@ -277,7 +277,7 @@ fn lapses(k: &mut Kernel<FakeIo, FakeTel>, sh: &Shared, f: SensorFrame) {
 fn the_deadman_counts_bus_silence() {
     let f = frame(2000, BIAS);
     let drives = |k: &Kernel<FakeIo, FakeTel>| {
-        fault(k) == 0 && matches!(last_cmd(k), MotorCmd::Drive { .. })
+        fault(k).is_empty() && matches!(last_cmd(k), MotorCmd::Drive { .. })
     };
 
     // silence from the boot tick: ticks 1..395 drive, tick 395 lapses
@@ -291,8 +291,8 @@ fn the_deadman_counts_bus_silence() {
     lapses(&mut k, &sh, f);
     run_to(&mut k, &sh, f, phase::SPARE_A);
     sh.table.with_table(|t| {
-        assert_eq!(t.telemetry.state.fault_code, faults::CODE_DEADMAN);
-        assert_eq!(t.telemetry.common.fault_flags, faults::BIT_DEADMAN);
+        assert_eq!(t.telemetry.state.fault_code, FaultCode::Deadman);
+        assert_eq!(t.telemetry.common.fault_flags, FaultFlags::DEADMAN);
     });
 
     // torque off clears the count; the enable edge at tick 410 restarts
@@ -304,7 +304,7 @@ fn the_deadman_counts_bus_silence() {
     sh.table
         .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     run_to(&mut k, &sh, f, phase::CONTROL);
-    assert_eq!(fault(&k), faults::BIT_DEADMAN);
+    assert_eq!(fault(&k), FaultFlags::DEADMAN);
     scan(&mut k, &sh, f, 395);
     assert!(drives(&k));
     lapses(&mut k, &sh, f);
@@ -357,7 +357,7 @@ fn the_deadman_counts_bus_silence() {
 fn the_deadman_reloads_a_field_written_under_torque() {
     let f = frame(2000, BIAS);
     let drives = |k: &Kernel<FakeIo, FakeTel>| {
-        fault(k) == 0 && matches!(last_cmd(k), MotorCmd::Drive { .. })
+        fault(k).is_empty() && matches!(last_cmd(k), MotorCmd::Drive { .. })
     };
     let write = |sh: &Shared, ticks: u16| {
         sh.table
@@ -409,11 +409,19 @@ fn the_deadman_publishes_the_permit_grant() {
     torque_on(&sh, 8000, 400);
     let mut k = kernel();
     run_to(&mut k, &sh, f, phase::SPARE_A);
-    assert_eq!(flags(&sh), flag::PERMIT, "a loaded countdown is the grant");
+    assert_eq!(
+        flags(&sh),
+        LimitFlags::PERMIT,
+        "a loaded countdown is the grant"
+    );
     scan(&mut k, &sh, f, 400);
     run_to(&mut k, &sh, f, phase::SPARE_A);
-    assert_eq!(fault(&k), faults::BIT_DEADMAN);
-    assert_eq!(flags(&sh), 0, "a lapsed count is no grant");
+    assert_eq!(fault(&k), FaultFlags::DEADMAN);
+    assert_eq!(
+        flags(&sh),
+        LimitFlags::empty(),
+        "a lapsed count is no grant"
+    );
 
     let sh = Shared::new();
     seed(&sh);
@@ -423,7 +431,11 @@ fn the_deadman_publishes_the_permit_grant() {
     sh.table
         .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     run_to(&mut k, &sh, f, phase::SPARE_A);
-    assert_eq!(flags(&sh), 0, "torque off drops the grant");
+    assert_eq!(
+        flags(&sh),
+        LimitFlags::empty(),
+        "torque off drops the grant"
+    );
 
     let sh = Shared::new();
     seed(&sh);
@@ -431,7 +443,7 @@ fn the_deadman_publishes_the_permit_grant() {
     let mut k = kernel();
     scan(&mut k, &sh, f, 100);
     run_to(&mut k, &sh, f, phase::SPARE_A);
-    assert_eq!(flags(&sh), 0, "no field, no grant");
+    assert_eq!(flags(&sh), LimitFlags::empty(), "no field, no grant");
 }
 
 /// The image keeps the bias tracker's feed: one sample a control period on
@@ -593,16 +605,27 @@ fn a_wide_code_reads_mid_band_and_the_trip_follows() {
         ..stuck
     };
     let want = run(none, mid);
-    assert_eq!(want, (0x8ff + 10 - BIAS as i16, 0xb00 + 4, 0, BIAS));
+    assert_eq!(
+        want,
+        (
+            0x8ff + 10 - BIAS as i16,
+            0xb00 + 4,
+            FaultFlags::empty(),
+            BIAS
+        )
+    );
     assert_eq!(run(map, stuck), want);
-    assert_eq!(run(none, stuck), (0x8ff - BIAS as i16, 0xb00, 0, BIAS));
+    assert_eq!(
+        run(none, stuck),
+        (0x8ff - BIAS as i16, 0xb00, FaultFlags::empty(), BIAS)
+    );
     // the crest on 0xbff: 1023 counts over the zero, 1033 with its slot
     let hot = SensorFrame {
         current: 0xbff,
         ..frame(2000, BIAS)
     };
-    assert_eq!(run(none, hot).2, 0);
-    assert_eq!(run(map, hot).2, faults::BIT_OVER_CURRENT);
+    assert_eq!(run(none, hot).2, FaultFlags::empty());
+    assert_eq!(run(map, hot).2, FaultFlags::OVER_CURRENT);
     // the zero on a wide code settles on the middle of its band
     let sh = Shared::new();
     seed(&sh);
@@ -638,8 +661,8 @@ fn publish_is_the_truth() {
         assert_ne!(t.telemetry.refs.window_floor_q15, 0);
         assert_ne!(t.telemetry.refs.window_v_floor_q15, 0);
         assert_eq!(t.telemetry.state.mode_active, Mode::OpenLoop as u8);
-        assert_eq!(t.telemetry.state.fault_code, faults::CODE_NONE);
-        assert_eq!(t.telemetry.common.fault_flags, 0);
+        assert_eq!(t.telemetry.state.fault_code, FaultCode::None);
+        assert_eq!(t.telemetry.common.fault_flags, FaultFlags::empty());
         let e = &t.telemetry.estimates;
         assert_eq!(
             (
@@ -654,14 +677,14 @@ fn publish_is_the_truth() {
             (0, 0, 0, 0, 0, 0, 0)
         );
         assert_eq!(t.telemetry.estimates.omega_hat_src, 0);
-        assert_eq!(t.telemetry.state.limit_flags, 0);
+        assert_eq!(t.telemetry.state.limit_flags, LimitFlags::empty());
         assert_eq!(t.telemetry.estimates.t_ntc_cc, 0);
-        assert_eq!(t.telemetry.estimates.therm_flags, 0);
+        assert_eq!(t.telemetry.estimates.therm_flags, ThermFlags::empty());
     });
     scan(&mut k, &sh, frame(1234, BIAS + 3000), 2 * DECIM_MED as u32);
     sh.table.with_table(|t| {
-        assert_eq!(t.telemetry.state.fault_code, faults::CODE_OVER_CURRENT);
-        assert_eq!(t.telemetry.common.fault_flags, faults::BIT_OVER_CURRENT);
-        assert_eq!(t.telemetry.state.limit_flags, 0);
+        assert_eq!(t.telemetry.state.fault_code, FaultCode::OverCurrent);
+        assert_eq!(t.telemetry.common.fault_flags, FaultFlags::OVER_CURRENT);
+        assert_eq!(t.telemetry.state.limit_flags, LimitFlags::empty());
     });
 }

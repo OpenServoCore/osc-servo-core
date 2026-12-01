@@ -21,7 +21,7 @@ use crate::kernel::KernelTiming;
 use crate::kernel::config::KernelConfig;
 #[cfg(not(feature = "experiment"))]
 use crate::math::sat_clamp;
-use crate::regions::telemetry::tick_flag;
+use crate::regions::telemetry::TickFlags;
 use crate::traits::MotorCmd;
 
 /// What the drive does until the medium half commands otherwise.
@@ -394,7 +394,10 @@ impl Fast {
             self.i_meas_last = i as i16;
         }
         if self.oc.sample(oc_over, cfg.limits.oc_trip_ticks) {
-            faults.raise(faults::BIT_OVER_CURRENT, faults::CODE_OVER_CURRENT);
+            faults.raise(
+                faults::FaultFlags::OVER_CURRENT,
+                faults::FaultCode::OverCurrent,
+            );
         }
         self.seen.duty_q15 = self.duty_q15;
         self.seen.i_meas_last = self.i_meas_last;
@@ -434,9 +437,11 @@ impl Fast {
         // the command whose window this frame's samples measured.
         let rev = (seen.duty_q15 >> 15) as i32;
         let duty = ((ticks as i32 ^ rev) - rev) as i16;
-        let flags = (tick_flag::I_VALID * m.i_meas.is_some() as u16)
-            | (tick_flag::FAULT * (faults.mask() != 0) as u16)
-            | (tick_flag::V_VALID * vdiff.is_some() as u16);
+        let flags = TickFlags::from_bits_retain(
+            (TickFlags::I_VALID.bits() * m.i_meas.is_some() as u16)
+                | (TickFlags::FAULT.bits() * !faults.mask().is_empty() as u16)
+                | (TickFlags::V_VALID.bits() * vdiff.is_some() as u16),
+        );
         use crate::regions::field::telemetry::tick as f;
         let t = &shared.table;
         t.set(f::I_TICK_COUNTS, seen.i_meas_last);
@@ -458,7 +463,7 @@ impl Fast {
         // a fault this tick's measurement or an earlier medium step raised
         // disables this drive; the loop-reset bookkeeping follows at the
         // medium step
-        let drive = if faults.mask() == 0 {
+        let drive = if faults.mask().is_empty() {
             cmd.drive
         } else {
             core::hint::cold_path();
@@ -595,7 +600,7 @@ impl Fast {
     ) -> MotorCmd {
         // a fault this tick's measurement or an earlier medium step raised
         // disables this drive
-        let drive = if faults.mask() == 0 {
+        let drive = if faults.mask().is_empty() {
             cmd.drive
         } else {
             core::hint::cold_path();

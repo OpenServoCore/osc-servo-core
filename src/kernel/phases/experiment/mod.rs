@@ -7,7 +7,7 @@
 use super::deadman::Deadman;
 use super::fast::{Command, Drive, Fast};
 use super::loops::faults::FaultLatch;
-use super::loops::limits::flag;
+use super::loops::limits::LimitFlags;
 use crate::Shared;
 use crate::kernel::config::KernelConfig;
 use crate::kernel::{DECIM_SLOW, KernelTiming};
@@ -63,7 +63,7 @@ impl Medium {
     /// goal. The mode byte is accepted and ignored.
     fn drive(&self, cfg: &KernelConfig, faults: &FaultLatch) -> Drive {
         let life = &self.life;
-        if !life.torque_enable || faults.mask() != 0 {
+        if !life.torque_enable || !faults.mask().is_empty() {
             return Drive::Off;
         }
         let max = cfg.loop_current.duty_max_q15 as i32;
@@ -108,7 +108,10 @@ impl Medium {
         // soft limits (kernel sec 2.7)
         let permit = self.life.torque_enable && self.deadman.loaded();
         t.set(f::refs::CURRENT_BIAS_COUNTS, fast.bias_counts());
-        t.set(f::state::LIMIT_FLAGS, permit as u8 * flag::PERMIT);
+        t.set(
+            f::state::LIMIT_FLAGS,
+            LimitFlags::from_bits_retain(permit as u8 * LimitFlags::PERMIT.bits()),
+        );
         t.set(f::state::MODE_ACTIVE, Mode::OpenLoop as u8);
         t.set(f::state::FAULT_CODE, faults.code());
         t.set(f::common::FAULT_FLAGS, faults.mask());

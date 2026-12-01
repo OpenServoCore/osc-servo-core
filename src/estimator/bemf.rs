@@ -30,7 +30,7 @@
 
 use crate::kernel::DECIM_MED;
 use crate::math::q_mul;
-use crate::regions::config::current_counts;
+use osc_servo_abi::units::{ShuntChain, current_counts};
 
 /// `recip_arr` Q: chip const-evals `(1 << RECIP_ARR_SHIFT) / pwm_arr`. Q24
 /// keeps reciprocal quantization under arr/2^24 relative (arr=1200 -> 0.007%
@@ -78,7 +78,12 @@ pub const BRUSH_DEV_MA: u16 = 40;
 /// board's sense chain (`current_counts`) over a half's DECIM_MED ticks.
 /// Const-eval only (`KernelTiming::brush_dev_max`).
 pub const fn brush_dev_max(shunt_r_mohm: u16, gain_milli: u16, vdd_mv: u16) -> i32 {
-    current_counts(BRUSH_DEV_MA, shunt_r_mohm, gain_milli, vdd_mv) as i32 * DECIM_MED as i32
+    let shunt = ShuntChain {
+        shunt_r_mohm,
+        gain_milli,
+        vdd_mv,
+    };
+    current_counts(BRUSH_DEV_MA, &shunt) as i32 * DECIM_MED as i32
 }
 
 /// Whether a bound keeps the half's bounded product one i32 multiply: the
@@ -554,7 +559,12 @@ mod tests {
     #[test]
     fn the_bound_is_40_ma_a_tick_through_the_dev_boards_chain() {
         // 60 mOhm, G 14.884, 3300 mV: 44 counts a tick, ten ticks a half
-        assert_eq!(current_counts(BRUSH_DEV_MA, 60, 14_884, 3300), 44);
+        let dev = ShuntChain {
+            shunt_r_mohm: 60,
+            gain_milli: 14_884,
+            vdd_mv: 3300,
+        };
+        assert_eq!(current_counts(BRUSH_DEV_MA, &dev), 44);
         assert_eq!(brush_dev_max(60, 14_884, 3300), DEV_MAX);
     }
 

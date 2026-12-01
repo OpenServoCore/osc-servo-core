@@ -15,34 +15,14 @@ use crate::regions::config::{ConfigLimits, ConfigPosSoft, StallResponse};
 
 /// `limit_flags` bits: what shaped the command. A term bit names a term
 /// whose ceiling sits under the cap and is the composed `i_lim_counts`.
-pub mod flag {
-    /// The command sat at the current ceiling: OpenLoop's duty ceiling held
-    /// under the goal, or a closed loop's current reference at the band.
-    pub const CEILING: u8 = 1 << 0;
-    /// The press or collision verdict folded the limit to `yield_current_counts`.
-    pub const YIELD: u8 = 1 << 1;
-    /// A soft limit closed one side of the band.
-    pub const ENDSTOP: u8 = 1 << 2;
-    /// The stall permit lease is live.
-    pub const PERMIT: u8 = 1 << 3;
-    /// Current mode's speed fold sits under the composed limit: the side
-    /// along the motion folds toward 0 near the speed ceiling.
-    pub const SPEED: u8 = 1 << 4;
-    /// The current cap or the speed ceiling is unset (0): every closed mode
-    /// is refused. From the configuration take, torque on or off.
-    pub const UNSET: u8 = 1 << 5;
-    /// The rail fold binds.
-    pub const RAIL: u8 = 1 << 6;
-    /// `goal_current` binds.
-    pub const GOAL: u8 = 1 << 7;
-}
+pub use crate::regions::telemetry::LimitFlags;
 
 /// The SLOW period, the heat update's step.
-pub const SLOW_PERIOD_MS: u32 = 1000 * DECIM_MED as u32 * DECIM_SLOW as u32 / TICK_HZ;
-const _: () = assert!((1000 * DECIM_MED as u32 * DECIM_SLOW as u32).is_multiple_of(TICK_HZ));
+pub use osc_servo_abi::units::HEAT_PERIOD_MS as SLOW_PERIOD_MS;
+const _: () = assert!(SLOW_PERIOD_MS * TICK_HZ == 1000 * DECIM_MED as u32 * DECIM_SLOW as u32);
 
 /// The longest leak: 2^15 SLOW periods, 524 s.
-pub const TAU_SHIFT_MAX: u32 = 15;
+pub use osc_servo_abi::units::HEAT_TAU_SHIFT_MAX as TAU_SHIFT_MAX;
 /// Heat state guard bits: at the longest leak a rising heat settles
 /// within 2^(15 - 5) = 1024 counts squared under the held square.
 const HEAT_GUARD: u32 = 5;
@@ -76,7 +56,10 @@ fn floor_log2(mut x: u32) -> u32 {
 
 /// The leak shift for `thermal_tau_s`: the nearest power of two of SLOW
 /// periods, so the EWMA's time constant lands within an octave of the
-/// winding's, 0 (one period) for anything under two.
+/// winding's, 0 (one period) for anything under two. It is
+/// `osc_servo_abi::units::heat_tau_shift` with `floor_log2` in place of
+/// `ilog2`, which the chip has no instruction for (unit
+/// `tau_shift_is_the_abi_encoding`).
 pub fn tau_shift(tau_s: u16) -> u8 {
     let periods = tau_s as u32 * 1000 / SLOW_PERIOD_MS;
     if periods < 2 {
@@ -168,13 +151,13 @@ impl Default for FoldIn {
 /// One `fold`'s verdict: the band, the composed magnitude it was built
 /// from (every term and the press fold, published as `i_lim_counts`; the
 /// endstop and the speed fold close sides under it, so the sides no longer
-/// recover it), and the bits (`flag`) of the ceiling that binds, ENDSTOP
+/// recover it), and the bits (`LimitFlags`) of the ceiling that binds, ENDSTOP
 /// and SPEED.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fold {
     pub band: IBand,
     pub lim: u16,
-    pub terms: u8,
+    pub terms: LimitFlags,
 }
 
 /// Stall timer + fold flag, the heat state and the cached rail ceiling.
@@ -262,8 +245,11 @@ impl LimitState {
         let mut lim = cap;
         let mut terms = 0;
         for (ceiling, bit) in [
-            (self.rail_cache, flag::RAIL),
-            (if goal_abs == 0 { u16::MAX } else { goal_abs }, flag::GOAL),
+            (self.rail_cache, LimitFlags::RAIL.bits()),
+            (
+                if goal_abs == 0 { u16::MAX } else { goal_abs },
+                LimitFlags::GOAL.bits(),
+            ),
         ] {
             if ceiling < lim {
                 lim = ceiling;
@@ -332,7 +318,7 @@ impl LimitState {
         }
         let ceiling = self.ceiling(cfg.current_limit_counts, inp.goal_abs);
         let mut lim = ceiling as u16;
-        let mut terms = (ceiling >> 16) as u8;
+        let mut terms = LimitFlags::from_bits_retain((ceiling >> 16) as u8);
         if self.stalled {
             lim = lim.min(cfg.yield_current_counts);
         }
@@ -346,11 +332,11 @@ impl LimitState {
         if !inp.stall_permit {
             if inp.theta_hat_counts >= soft.pos_max_soft_counts {
                 band.hi = 0;
-                terms |= flag::ENDSTOP;
+                terms |= LimitFlags::ENDSTOP;
             }
             if inp.theta_hat_counts <= soft.pos_min_soft_counts {
                 band.lo = 0;
-                terms |= flag::ENDSTOP;
+                terms |= LimitFlags::ENDSTOP;
             }
         }
         // one compare outside Current mode: u16::MAX is never under lim
@@ -362,7 +348,7 @@ impl LimitState {
             if inp.omega_q16 <= 0 {
                 band.lo = band.lo.max(-fold);
             }
-            terms |= flag::SPEED;
+            terms |= LimitFlags::SPEED;
         }
         Fold { band, lim, terms }
     }
@@ -512,9 +498,17 @@ mod tests {
         let f = free(&mut st, &CFG);
         assert_eq!(f.band.hi, 1200);
         assert_eq!(f.lim, 1200);
-        assert_eq!(f.terms, 0);
+        assert_eq!(f.terms, LimitFlags::empty());
         assert!(!st.stalled());
         assert!(!st.stall_fault_pending());
+    }
+
+    #[test]
+    fn tau_shift_is_the_abi_encoding() {
+        for tau_s in 0..=u16::MAX {
+            let abi = osc_servo_abi::units::heat_tau_shift(tau_s);
+            assert_eq!(tau_shift(tau_s), abi, "{tau_s}");
+        }
     }
 
     #[test]
@@ -705,7 +699,11 @@ mod tests {
         let f = fold(&mut st, &hit, &CFG);
         assert_eq!(f.band.hi, 300);
         assert!(st.stalled());
-        assert_eq!(f.terms, 0, "the fold is the verdict, not a term");
+        assert_eq!(
+            f.terms,
+            LimitFlags::empty(),
+            "the fold is the verdict, not a term"
+        );
         // at the threshold is not a spike
         let mut st = LimitState::new();
         let touch = FoldIn {
@@ -764,7 +762,7 @@ mod tests {
         for _ in 0..2000 {
             slow_period(&mut st, 1200, &cfg);
             let f = free(&mut st, &cfg);
-            assert_eq!((f.band.hi, f.terms), (1200, 0));
+            assert_eq!((f.band.hi, f.terms), (1200, LimitFlags::empty()));
         }
         for _ in 0..100 {
             assert_eq!(fold_at(&mut st, 1200, 0, &cfg).hi, 1200);
@@ -785,10 +783,10 @@ mod tests {
         assert_eq!(free_fold(&mut st, &CFG), 1200);
         rail(&mut st, 900, &CFG);
         let f = free(&mut st, &CFG);
-        assert_eq!((f.band.hi, f.terms), (1200, 0));
+        assert_eq!((f.band.hi, f.terms), (1200, LimitFlags::empty()));
         rail(&mut st, 800, &CFG);
         let f = free(&mut st, &CFG);
-        assert_eq!((f.band.hi, f.terms), (600, flag::RAIL));
+        assert_eq!((f.band.hi, f.terms), (600, LimitFlags::RAIL));
         rail(&mut st, 750, &CFG);
         assert_eq!(free_fold(&mut st, &CFG), 300);
         rail(&mut st, 700, &CFG);
@@ -797,7 +795,7 @@ mod tests {
         assert_eq!(free_fold(&mut st, &CFG), 0);
         rail(&mut st, 3000, &CFG);
         let f = free(&mut st, &CFG);
-        assert_eq!((f.band.hi, f.terms), (1200, 0));
+        assert_eq!((f.band.hi, f.terms), (1200, LimitFlags::empty()));
         // a saturated slope far over the floor never binds
         let steep = LimitCfg {
             rail_fold_q8: u16::MAX,
@@ -831,11 +829,11 @@ mod tests {
             )
         };
         let f = at(&mut st, 400);
-        assert_eq!((f.band.hi, f.terms), (400, flag::GOAL));
+        assert_eq!((f.band.hi, f.terms), (400, LimitFlags::GOAL));
         let f = at(&mut st, 5000);
-        assert_eq!((f.band.hi, f.terms), (1200, 0));
+        assert_eq!((f.band.hi, f.terms), (1200, LimitFlags::empty()));
         let f = at(&mut st, 0);
-        assert_eq!((f.band.hi, f.terms), (1200, 0));
+        assert_eq!((f.band.hi, f.terms), (1200, LimitFlags::empty()));
         // a goal over the fold leaves the fold standing on the verdict
         for _ in 0..10 {
             fold_at(&mut st, 480, 0, &CFG);
@@ -849,7 +847,7 @@ mod tests {
         assert_eq!(f.band.hi, 300);
         assert_eq!(
             f.terms,
-            flag::GOAL,
+            LimitFlags::GOAL,
             "the goal binds the min, the fold rides under"
         );
     }
@@ -872,16 +870,19 @@ mod tests {
         // retreat keeps the composed limit - one band carries both verdicts
         let f = at(&mut st, 4000);
         assert_eq!((f.band.lo, f.band.hi), (-1200, 0));
-        assert_eq!((f.lim, f.terms), (1200, flag::ENDSTOP));
+        assert_eq!((f.lim, f.terms), (1200, LimitFlags::ENDSTOP));
         // mirrored at min
         let f = at(&mut st, -4000);
         assert_eq!((f.band.lo, f.band.hi), (0, 1200));
-        assert_eq!((f.lim, f.terms), (1200, flag::ENDSTOP));
+        assert_eq!((f.lim, f.terms), (1200, LimitFlags::ENDSTOP));
         // past the wall keeps protecting
         assert_eq!(at(&mut st, 5000).band.hi, 0);
         // mid-range: symmetric
         let f = at(&mut st, 0);
-        assert_eq!((f.band.lo, f.band.hi, f.terms), (-1200, 1200, 0));
+        assert_eq!(
+            (f.band.lo, f.band.hi, f.terms),
+            (-1200, 1200, LimitFlags::empty())
+        );
         // past the min wall mirrors it
         let b = at(&mut st, -5000).band;
         assert_eq!((b.lo, b.hi), (0, 1200));
@@ -911,12 +912,12 @@ mod tests {
             },
             &CFG,
         );
-        assert_eq!((f.band.hi, f.terms), (6, flag::RAIL));
+        assert_eq!((f.band.hi, f.terms), (6, LimitFlags::RAIL));
         // the goal at the rail's value: a tie names both
         let mut tie = LimitState::new();
         rail(&mut tie, 800, &CFG);
         let at_rail = free(&mut tie, &CFG);
-        assert_eq!((at_rail.band.hi, at_rail.terms), (600, flag::RAIL));
+        assert_eq!((at_rail.band.hi, at_rail.terms), (600, LimitFlags::RAIL));
         let f = fold(
             &mut tie,
             &FoldIn {
@@ -926,7 +927,10 @@ mod tests {
             },
             &CFG,
         );
-        assert_eq!((f.band.hi, f.terms), (600, flag::RAIL | flag::GOAL));
+        assert_eq!(
+            (f.band.hi, f.terms),
+            (600, LimitFlags::RAIL | LimitFlags::GOAL)
+        );
         // endstop zero beats everything
         assert_eq!(
             fold(
@@ -1089,35 +1093,48 @@ mod tests {
         };
         let f = at(&mut st, 400, 1 << 16, 0);
         assert_eq!((f.band.lo, f.band.hi), (-1200, 400));
-        assert_eq!((f.lim, f.terms), (1200, flag::SPEED));
+        assert_eq!((f.lim, f.terms), (1200, LimitFlags::SPEED));
         let f = at(&mut st, 400, -1 << 16, 0);
         assert_eq!((f.band.lo, f.band.hi), (-400, 1200));
-        assert_eq!((f.lim, f.terms), (1200, flag::SPEED));
+        assert_eq!((f.lim, f.terms), (1200, LimitFlags::SPEED));
         let f = at(&mut st, 400, 0, 0);
-        assert_eq!((f.band.lo, f.band.hi, f.terms), (-400, 400, flag::SPEED));
+        assert_eq!(
+            (f.band.lo, f.band.hi, f.terms),
+            (-400, 400, LimitFlags::SPEED)
+        );
         // over the ceiling: no torque along the motion, the brake side open
         let f = at(&mut st, 0, 5000 << 16, 0);
-        assert_eq!((f.band.lo, f.band.hi, f.terms), (-1200, 0, flag::SPEED));
+        assert_eq!(
+            (f.band.lo, f.band.hi, f.terms),
+            (-1200, 0, LimitFlags::SPEED)
+        );
         let f = at(&mut st, 0, -5000 << 16, 0);
-        assert_eq!((f.band.lo, f.band.hi, f.terms), (0, 1200, flag::SPEED));
+        assert_eq!(
+            (f.band.lo, f.band.hi, f.terms),
+            (0, 1200, LimitFlags::SPEED)
+        );
         let f = at(&mut st, 0, 0, 0);
         assert_eq!((f.band.lo, f.band.hi), (0, 0));
         // a fold at or over the composed limit does not bind
         for fold in [1200, 5000, u16::MAX] {
             let f = at(&mut st, fold, 1 << 16, 0);
-            assert_eq!((f.band.lo, f.band.hi, f.terms), (-1200, 1200, 0), "{fold}");
+            assert_eq!(
+                (f.band.lo, f.band.hi, f.terms),
+                (-1200, 1200, LimitFlags::empty()),
+                "{fold}"
+            );
         }
         // under the endstop: the closed side stays 0, the fold takes the
         // other only when the motion runs that way
         let f = at(&mut st, 400, 1 << 16, 4000);
         assert_eq!(
             (f.band.lo, f.band.hi, f.terms),
-            (-1200, 0, flag::ENDSTOP | flag::SPEED)
+            (-1200, 0, LimitFlags::ENDSTOP | LimitFlags::SPEED)
         );
         let f = at(&mut st, 400, -1 << 16, 4000);
         assert_eq!(
             (f.band.lo, f.band.hi, f.terms),
-            (-400, 0, flag::ENDSTOP | flag::SPEED)
+            (-400, 0, LimitFlags::ENDSTOP | LimitFlags::SPEED)
         );
         // every fold and every speed keeps lo <= 0 <= hi
         for fold in [0, 1, 599, 1199, 1200, u16::MAX] {

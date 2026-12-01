@@ -3,9 +3,9 @@ use core::mem::MaybeUninit;
 use control_table::{RegisterFile, Snapshot};
 use heapless::Vec;
 use osc_protocol::FrameBytes;
-use osc_protocol::frame::uid_prefix_matches;
+use osc_protocol::frame::EnumReq;
 use osc_protocol::wire::{Id, MAX_PAYLOAD, MgmtOp, ResultCode};
-use osc_servo_abi::table::telemetry::{STATUS_FLAG_UNSAVED, STATUS_SAVE_CLEARS};
+use osc_servo_abi::table::telemetry::StatusFlags;
 
 use super::hooks::ControlTableHooks;
 use crate::kernel;
@@ -13,7 +13,7 @@ use crate::persist::{CALIB_LEN, CONFIG_LEN, PROFILE_LEN, PersistTable, StoreErro
 use crate::regions::burst::state as burst_state;
 use crate::regions::control::addr::lifecycle::MODE;
 use crate::regions::field::profile::slots::PROFILE_WORDS;
-use crate::regions::profile::{PROFILE_SLOTS, SPANS_PER_SLOT};
+use crate::regions::profile::{PROFILE_SLOTS, SPANS_PER_SLOT, SpanWord};
 use crate::regions::{
     CALIB_BASE_ADDR, CALIB_REGION_SIZE, CONFIG_BASE_ADDR, CONFIG_REGION_SIZE, PROFILE_BASE_ADDR,
     PROFILE_REGION_SIZE, SAVED_END, SAVED_START,
@@ -22,8 +22,7 @@ use crate::tel::{Chunk, Chunks};
 use crate::traits::{
     Dispatch, Dispatched, GATHER_MAX, Payload, Reboot, Reply, Request, RequestCtx, Status,
 };
-use crate::{ControlTableCell, Error, Shared, StagedWrites};
-use control_table::STAGE_ENTRY_CAP;
+use crate::{Error, STAGE_WRITES, Shared, StagedWrites};
 
 /// A span overlapping the kernel's inputs: its commit runs under an odd
 /// configuration count (`Shared::config_commit_begin`).
@@ -41,12 +40,12 @@ fn mode_in(addr: u16, head: &[u8], tail: &[u8]) -> Option<u8> {
 }
 
 /// Map a control-table write/stage failure onto an osc-native result code
-/// (sec 5.3 layer 2). Read-only writes are `Access`; field-rule rejections are
+/// (protocol sec 4.3 layer 2). Read-only writes are `Access`; field-rule rejections are
 /// `Validation`; the rest (bounds, staging-full) are `Range`.
 fn error_to_result(e: Error) -> ResultCode {
     match e {
-        Error::AccessError => ResultCode::Access,
-        Error::ValidationError(_) => ResultCode::Validation,
+        Error::Access => ResultCode::Access,
+        Error::Validation(_) => ResultCode::Validation,
         _ => ResultCode::Range,
     }
 }
@@ -77,14 +76,14 @@ unsafe impl Sync for PendingWrite {}
 /// reassembly; each [`Dispatch::dispatch`] call carries its whole payload.
 pub struct Dispatcher<'a> {
     shared: &'a Shared,
-    staged: &'a mut StagedWrites<ControlTableCell>,
+    staged: &'a mut StagedWrites,
     pending: &'a mut Option<PendingWrite>,
 }
 
 impl<'a> Dispatcher<'a> {
     pub(crate) fn new(
         shared: &'a Shared,
-        staged: &'a mut StagedWrites<ControlTableCell>,
+        staged: &'a mut StagedWrites,
         pending: &'a mut Option<PendingWrite>,
     ) -> Self {
         Self {
@@ -105,12 +104,13 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// Device-level ALERT bit: set on every status while the alarm register is
-    /// nonzero (sec 5.3 layer 3).
+    /// nonzero (protocol sec 4.3 layer 3).
     fn alert(&self) -> bool {
-        self.shared
+        !self
+            .shared
             .table
             .get(crate::regions::field::telemetry::common::FAULT_FLAGS)
-            != 0
+            .is_empty()
     }
 }
 
@@ -154,7 +154,7 @@ impl Dispatch for Dispatcher<'_> {
                 self.assign(alert, &ctx, uid, new_id, reply);
                 Dispatched::Done
             }
-            // sec 9.3: broadcast-only (decode enforces), so no ack precedes the
+            // protocol sec 8.3: broadcast-only (decode enforces), so no ack precedes the
             // train -- an ack's own break would count as a ruler mark.
             Request::Calibrate { gap_us, gaps } => {
                 reply.begin_clock_cal(gap_us, gaps);
@@ -201,7 +201,7 @@ impl Dispatch for Dispatcher<'_> {
         self.shared.bus_touch();
         self.after_commit(addr, len);
         let mut hooks = ControlTableHooks::new(reply);
-        self.shared.table.dispatch_events(addr, len, &mut hooks);
+        self.shared.table.run_hooks(addr, len, &mut hooks);
         hooks.finish(|| self.tel_chunks());
     }
 
@@ -238,7 +238,7 @@ impl Dispatcher<'_> {
         let _ = reply.send_status(status);
     }
 
-    /// Empty-payload status gated on the reply contract (sec 5.3 layer 2).
+    /// Empty-payload status gated on the reply contract (protocol sec 4.3 layer 2).
     fn ack<R: Reply>(alert: bool, ctx: &RequestCtx, result: Result<(), Error>, reply: &mut R) {
         let code = match result {
             Ok(()) => ResultCode::Ok,
@@ -273,7 +273,7 @@ impl Dispatcher<'_> {
         self.shared.data_state_after_commit(addr, len);
     }
 
-    /// sec 9.4 unsaved: a committed span landing in CONFIG, CALIB or
+    /// protocol sec 8.4 unsaved: a committed span landing in CONFIG, CALIB or
     /// PROFILE sets the telemetry unsaved bit (a successful SAVE clears
     /// it); a position table STORE or COMMIT marks it at its run
     /// (`pos_lut_after_commit`).
@@ -284,7 +284,7 @@ impl Dispatcher<'_> {
         if addr < SAVED_END && end > SAVED_START {
             let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
             let t = &self.shared.table;
-            t.set(f, t.get(f) | STATUS_FLAG_UNSAVED);
+            t.set(f, t.get(f) | StatusFlags::UNSAVED);
         }
     }
 
@@ -378,8 +378,8 @@ impl Dispatcher<'_> {
         }
     }
 
-    /// PROFILE read (sec 5.2): resolve the slot's span words against the live
-    /// table and gather-send the concatenation. Errors are read-time (sec 5.3):
+    /// PROFILE read (protocol sec 4.2): resolve the slot's span words against the live
+    /// table and gather-send the concatenation. Errors are read-time (protocol sec 4.3):
     /// a bad slot index, an empty slot, or an out-of-bounds span is `range`;
     /// a total past the frame ceiling is `limit`.
     fn read_profile<R: Reply>(&mut self, alert: bool, ctx: &RequestCtx, slot: u8, reply: &mut R) {
@@ -396,22 +396,23 @@ impl Dispatcher<'_> {
                 },
             )
         };
-        if slot >= PROFILE_SLOTS {
+        if slot as usize >= PROFILE_SLOTS {
             return nack(reply, ResultCode::Range);
         }
         let first = slot as usize * SPANS_PER_SLOT;
-        let words: [u16; SPANS_PER_SLOT] = core::array::from_fn(|i| {
+        let words: [SpanWord; SPANS_PER_SLOT] = core::array::from_fn(|i| {
             PROFILE_WORDS
                 .at(first + i)
-                .map_or(0, |w| self.shared.table.get(w))
+                .map_or(SpanWord::DISABLED, |w| self.shared.table.get(w))
         });
         let mut spans = [const { MaybeUninit::<Payload>::uninit() }; GATHER_MAX];
         let mut n = 0;
         let mut total: u16 = 0;
         for w in words {
-            let Some((addr, count)) = crate::regions::profile::span_of(w) else {
-                continue; // disabled word: skipped, not a terminator (sec 5.2)
+            let Some((addr, count)) = w.span() else {
+                continue; // disabled word: skipped, not a terminator (protocol sec 4.2)
             };
+            let count = u16::from(count);
             let Ok(data) = self.shared.table.span(addr, count) else {
                 return nack(reply, ResultCode::Range);
             };
@@ -494,10 +495,10 @@ impl Dispatcher<'_> {
     fn apply_commit<R: Reply>(&mut self, alert: bool, ctx: &RequestCtx, reply: &mut R) {
         // Capture each entry's span before the commit clears the buffer, so
         // hooks fire on the applied values (apply-then-events, mirroring write).
-        let mut spans: Vec<(u16, u16), STAGE_ENTRY_CAP> = Vec::new();
+        let mut spans: Vec<(u16, u16), STAGE_WRITES> = Vec::new();
         let mut config = false;
         let mut mode = None;
-        for (addr, data) in self.staged.iter_all() {
+        for (addr, data) in self.staged.iter() {
             let len = data.len() as u16;
             config |= reaches_the_kernel(addr, len);
             mode = mode_in(addr, data, &[]).or(mode);
@@ -510,7 +511,7 @@ impl Dispatcher<'_> {
         if config {
             self.shared.config_commit_begin();
         }
-        for (addr, data) in self.staged.iter_all() {
+        for (addr, data) in self.staged.iter() {
             // SAFETY: `write` staged each entry on this table type only
             // after `check_split` passed it, and on one core no typed access
             // overlaps one of the stores.
@@ -521,7 +522,7 @@ impl Dispatcher<'_> {
         let mut hooks = ControlTableHooks::new(reply);
         for &(addr, len) in &spans {
             self.after_commit(addr, len);
-            self.shared.table.dispatch_events(addr, len, &mut hooks);
+            self.shared.table.run_hooks(addr, len, &mut hooks);
         }
         hooks.finish(|| self.tel_chunks());
         // closed after the hooks, not right behind the stores: the ack
@@ -531,7 +532,7 @@ impl Dispatcher<'_> {
         }
     }
 
-    /// sec 9.2 ENUM: reply with the full UID iff ours begins with the queried
+    /// protocol sec 8.2 ENUM: reply with the full UID iff ours begins with the queried
     /// prefix. A mismatch stays silent -- on the broadcast wire, silence and
     /// collision garbage are the host's two tree-descent signals, and a nack
     /// would only manufacture collisions.
@@ -547,7 +548,7 @@ impl Dispatcher<'_> {
             return;
         }
         let uid = self.shared.uid();
-        if !uid_prefix_matches(uid, prefix_len, prefix) {
+        if !(EnumReq { prefix_len, prefix }).matches(uid) {
             return;
         }
         Self::send(
@@ -562,7 +563,7 @@ impl Dispatcher<'_> {
         );
     }
 
-    /// sec 9.2 ASSIGN: the servo whose UID matches takes the id -- applied
+    /// protocol sec 8.2 ASSIGN: the servo whose UID matches takes the id -- applied
     /// immediately (`set_id`, not the deferred `stage_id`) so the ack leaves
     /// from the new id, and mirrored into the config ID register so a later
     /// SAVE persists it (volatile until then). Non-matching servos stay
@@ -579,14 +580,14 @@ impl Dispatcher<'_> {
             return;
         }
         if Id::try_unicast(new_id).is_none() {
-            let e = Error::ValidationError(control_table::ValidationKind::Compare);
+            let e = Error::Validation(control_table::ValidationKind::Compare);
             return Self::ack(alert, ctx, Err(e), reply);
         }
         use crate::regions::field::{config, telemetry};
         let t = &self.shared.table;
         t.set(config::common::ID, new_id);
         let f = telemetry::common::STATUS_FLAGS;
-        t.set(f, t.get(f) | STATUS_FLAG_UNSAVED);
+        t.set(f, t.get(f) | StatusFlags::UNSAVED);
         reply.set_id(new_id);
         Self::ack(alert, ctx, Ok(()), reply);
     }
@@ -604,28 +605,27 @@ impl Dispatcher<'_> {
             MgmtOp::Factory => self.factory(alert, ctx, reply),
             MgmtOp::Reboot => self.reboot(alert, ctx, args, reply),
             // ENUM/ASSIGN/CAL decode to dedicated Request variants; one
-            // arriving Mgmt-wrapped is answered like any unknown op.
-            MgmtOp::Enum | MgmtOp::Assign | MgmtOp::Cal => {
-                self.instruction_error(alert, ctx, reply)
-            }
+            // arriving Mgmt-wrapped is answered like any unknown op, and so
+            // is a sub-op this firmware does not know.
+            _ => self.instruction_error(alert, ctx, reply),
         }
     }
 
-    /// sec 9.4 SAVE -- the only flash-touching operation. Torque gates it (the
+    /// protocol sec 8.4 SAVE -- the only flash-touching operation. Torque gates it (the
     /// ms-scale program stall is the mid-motion hazard, not the data), and
     /// the ack leaves AFTER the store returns: ack == durable, and a failed
     /// program surfaces as `hardware` instead of a lie. A posted data job
     /// runs here first (a COMMIT the main loop has not judged yet must not
     /// persist as the identity) and the position table settles to what the
     /// kernel applies; success clears the unsaved bit and both store bits
-    /// (`STATUS_SAVE_CLEARS`).
+    /// (`StatusFlags::SAVE_CLEARS`).
     fn save<R: Reply>(&mut self, alert: bool, ctx: &RequestCtx, reply: &mut R) {
         if self
             .shared
             .table
             .get(crate::regions::field::control::lifecycle::TORQUE_ENABLE)
         {
-            return Self::ack(alert, ctx, Err(Error::AccessError), reply);
+            return Self::ack(alert, ctx, Err(Error::Access), reply);
         }
         self.shared.data_job_service();
         self.shared.pos_lut_settle();
@@ -634,7 +634,7 @@ impl Dispatcher<'_> {
             Ok(()) => {
                 let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
                 let t = &self.shared.table;
-                t.set(f, t.get(f) & !STATUS_SAVE_CLEARS);
+                t.set(f, t.get(f) - StatusFlags::SAVE_CLEARS);
                 ResultCode::Ok
             }
             Err(StoreError) => ResultCode::Hardware,
@@ -643,7 +643,7 @@ impl Dispatcher<'_> {
     }
 
     /// Stream the persisted regions into the store -- the slices borrow the
-    /// table in place (no staging copy, sec 9.4); blocking for the erase +
+    /// table in place (no staging copy); blocking for the erase +
     /// program duration.
     fn persist_table(&self) -> Result<(), StoreError> {
         let store = self.shared.store().ok_or(StoreError)?;
@@ -672,7 +672,7 @@ impl Dispatcher<'_> {
         })
     }
 
-    /// sec 9.5 REBOOT: the mode, and the bootloader's rate (sec 9.6), are
+    /// protocol sec 8.5 REBOOT: the mode, and the bootloader's rate (protocol sec 8.6), are
     /// required args; without them the REBOOT nacks `range` and the servo
     /// stays up.
     fn reboot<R: Reply>(&mut self, alert: bool, ctx: &RequestCtx, args: FrameBytes, reply: &mut R) {
@@ -683,7 +683,7 @@ impl Dispatcher<'_> {
         reply.stage_reboot(reboot);
     }
 
-    /// sec 9.5 FACTORY: wipe both saved slots, ack, then stage the reboot that
+    /// protocol sec 8.5 FACTORY: wipe both saved slots, ack, then stage the reboot that
     /// re-seeds board defaults -- the erased store IS the factory state.
     /// Same torque gate as SAVE (erase is the same stall class, and it ends
     /// in a reboot); a failed wipe nacks `hardware` and does NOT reboot.
@@ -693,7 +693,7 @@ impl Dispatcher<'_> {
             .table
             .get(crate::regions::field::control::lifecycle::TORQUE_ENABLE)
         {
-            return Self::ack(alert, ctx, Err(Error::AccessError), reply);
+            return Self::ack(alert, ctx, Err(Error::Access), reply);
         }
         let wiped = self.shared.store().ok_or(StoreError).and_then(|s| s.wipe());
         match wiped {

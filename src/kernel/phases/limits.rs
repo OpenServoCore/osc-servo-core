@@ -84,7 +84,7 @@ impl Medium {
             q_mul_u(v, self.vbus.recip_q15(), 15).min(cfg.ol_floor_q15 as u32) as u16
         };
         if self.life != Life::Off && self.limits.stall_fault_pending() {
-            faults.raise(faults::BIT_STALL, faults::CODE_STALL);
+            faults.raise(faults::FaultFlags::STALL, faults::FaultCode::Stall);
         }
         // pinned = last command sat at a nonzero ceiling, in OpenLoop the
         // duty ceiling held under the goal
@@ -95,10 +95,12 @@ impl Medium {
             prev_lim != 0 && self.i_ref_cc.unsigned_abs() >= prev_lim as u32
         };
         self.i_lim = lim;
-        self.limit_flags = (pinned as u8 * limits::flag::CEILING)
-            | (self.limits.stalled() as u8 * limits::flag::YIELD)
-            | (permit as u8 * limits::flag::PERMIT)
-            | cfg.unset_flag
+        use limits::LimitFlags as F;
+        self.limit_flags = F::from_bits_retain(
+            (pinned as u8 * F::CEILING.bits())
+                | (self.limits.stalled() as u8 * F::YIELD.bits())
+                | (permit as u8 * F::PERMIT.bits()),
+        ) | cfg.unset_flag
             | terms;
     }
 }

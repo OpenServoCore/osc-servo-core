@@ -28,7 +28,7 @@ pub mod probe;
 #[cfg(test)]
 mod tests;
 
-use osc_protocol::wire::LAW_BREAK_BIT_TIMES;
+use osc_protocol::wire::BREAK_BIT_TIMES;
 
 use crate::kernel::{DECIM_MED, TICK_HZ, burst_starts, lane_holds, phase};
 
@@ -279,7 +279,7 @@ pub const TEL_ROW_MEAN: u32 = TEL_ROW;
 /// stores. E: 39 priced, plus 10%.
 pub const TEL_BANK: u32 = 43;
 
-/// The TX lane a TEL burst's kernel owns (protocol sec 5.6), on top of
+/// The TX lane a TEL burst's kernel owns (protocol sec 4.4), on top of
 /// the TEL tick. E: each priced on the release image's executed path with
 /// the fetch model (per straight run 3 HCLK a flash word spanned and 3 for
 /// the taken transfer into it, or 1 an instruction and 2 a load or store
@@ -603,8 +603,8 @@ pub const BUDGET_BAUD_HZ: u32 = 3_000_000;
 /// The extra spin a trigger body (and so its frame) takes at `baud_hz` over
 /// the [`BUDGET_BAUD_HZ`] budget. Host-side: it divides.
 pub const fn spin_extra(baud_hz: u32) -> u32 {
-    let spin = LAW_BREAK_BIT_TIMES * CLOCK_HZ / baud_hz;
-    let at_budget = LAW_BREAK_BIT_TIMES * CLOCK_HZ / BUDGET_BAUD_HZ;
+    let spin = BREAK_BIT_TIMES * CLOCK_HZ / baud_hz;
+    let at_budget = BREAK_BIT_TIMES * CLOCK_HZ / BUDGET_BAUD_HZ;
     spin.saturating_sub(at_budget)
 }
 

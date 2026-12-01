@@ -67,19 +67,15 @@ pub struct NtcCfg {
     pub k2_q24: u16,
 }
 
-/// `therm_flags` bits.
-pub mod flag {
-    /// No NTC curve: `t_winding_cc` reads the sentinel.
-    pub const UNSET: u8 = 1 << 0;
-    /// The NTC reads a rail or its curve a temperature outside the band:
-    /// `t_winding_cc` reads [`super::NTC_FAULT_CC`].
-    pub const NTC_FAULT: u8 = 1 << 1;
-}
+/// `therm_flags`: UNSET while no NTC curve is set (`t_winding_cc` reads
+/// [`UNSET_CC`]), NTC_FAULT while the NTC reads a rail or its curve a
+/// temperature outside the band (`t_winding_cc` reads [`NTC_FAULT_CC`]).
+pub use crate::regions::telemetry::ThermFlags;
 
-/// `t_winding_cc` while UNSET.
-pub const UNSET_CC: i16 = i16::MIN;
-/// `t_winding_cc` while NTC_FAULT: over every cutoff.
-pub const NTC_FAULT_CC: i16 = i16::MAX;
+/// `t_winding_cc` while UNSET, and while NTC_FAULT: over every cutoff.
+pub use osc_servo_abi::table::telemetry::{
+    T_WINDING_NTC_FAULT_CC as NTC_FAULT_CC, T_WINDING_UNSET_CC as UNSET_CC,
+};
 
 const ADC_FULL: u32 = 4096;
 /// A raw count this close to a rail is an open or shorted divider, never
@@ -92,12 +88,9 @@ const NTC_RAIL_COUNTS: u16 = 8;
 const NTC_BAND_LO_CC: i16 = -4000;
 const NTC_BAND_HI_CC: i16 = 15_000;
 
-/// Copper's resistance rise per centi-C, 0.00393 per C, Q26: the slope
-/// `r_q12` is defined on, `r(T) = r_q12 x (1 + ALPHA x (T - 25.00 C))`, so
-/// a host converts a measurement to 25.00 C with this constant.
-pub const ALPHA_Q26: u32 = 2637;
-/// The temperature `r_q12` is stored at, centi-C.
-pub const R_REF_CC: i32 = 2500;
+/// Copper's resistance rise per centi-C, Q26, and the temperature `r_q12`
+/// is stored at: `r(T) = r_q12 x (1 + ALPHA x (T - 25.00 C))`.
+pub use osc_servo_abi::units::{COPPER_ALPHA_Q26 as ALPHA_Q26, R_REF_CC};
 /// The rise fed back into the heat input stops here, 150 C over the NTC:
 /// the bound keeps the warm factor under 2^16 so its product with the
 /// square fits u32 (`limits::heat`), whatever cutoff the host wrote.
@@ -129,9 +122,9 @@ pub fn ntc_cc(raw: u16, ntc: &NtcCfg) -> Option<i16> {
     let d = (ntc.raw_ref as i32 - raw as i32).max(-span).min(span);
     let t =
         ntc.t_ref_cc as i32 + q_mul(d, ntc.k1_q88 as i32, 8) + q_mul(d * d, ntc.k2_q24 as i32, 24);
-    (i16::MIN as i32 + 1..=i16::MAX as i32)
-        .contains(&t)
-        .then_some(t as i16)
+    // Saturated, not dropped: a curve steep enough to leave an i16 still
+    // reads outside the band, so it is NTC_FAULT and not UNSET.
+    Some(t.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16)
 }
 
 /// The rise over the NTC for `heat` counts squared, centi-C, saturating.
@@ -145,7 +138,7 @@ pub struct WindingTherm {
     t_ntc_cc: i16,
     /// The last published excess over the NTC, the heat input's feedback.
     rise_cc: u16,
-    flags: u8,
+    flags: ThermFlags,
 }
 
 impl Default for WindingTherm {
@@ -160,7 +153,7 @@ impl WindingTherm {
             t_cc: UNSET_CC,
             t_ntc_cc: 0,
             rise_cc: 0,
-            flags: flag::UNSET,
+            flags: ThermFlags::UNSET,
         }
     }
 
@@ -175,10 +168,10 @@ impl WindingTherm {
             self.t_ntc_cc = t;
         }
         (self.t_cc, self.rise_cc, self.flags) = match ntc {
-            _ if railed => (NTC_FAULT_CC, 0, flag::NTC_FAULT),
-            None => (UNSET_CC, 0, flag::UNSET),
+            _ if railed => (NTC_FAULT_CC, 0, ThermFlags::NTC_FAULT),
+            None => (UNSET_CC, 0, ThermFlags::UNSET),
             Some(t) if !(NTC_BAND_LO_CC..=NTC_BAND_HI_CC).contains(&t) => {
-                (NTC_FAULT_CC, 0, flag::NTC_FAULT)
+                (NTC_FAULT_CC, 0, ThermFlags::NTC_FAULT)
             }
             Some(t) => {
                 let rise = (rise_cc(heat[0], cfg.rise_q016) + rise_cc(heat[1], cfg.rise2_q016))
@@ -186,7 +179,7 @@ impl WindingTherm {
                 (
                     (t as i32 + rise).min(i16::MAX as i32) as i16,
                     rise as u16,
-                    0,
+                    ThermFlags::empty(),
                 )
             }
         };
@@ -206,7 +199,7 @@ impl WindingTherm {
     /// 0 for an unidentified winding. The correction truncates toward
     /// zero, so an identified winding never reads 0 on a cold board.
     pub fn r_hat_q12(&self, r_q12: u16) -> u16 {
-        let d = if self.flags == 0 {
+        let d = if self.flags.is_empty() {
             let rise = if self.rise_cc > RISE_FEEDBACK_MAX_CC {
                 core::hint::cold_path();
                 RISE_FEEDBACK_MAX_CC
@@ -234,7 +227,7 @@ impl WindingTherm {
         self.t_ntc_cc
     }
 
-    pub fn flags(&self) -> u8 {
+    pub fn flags(&self) -> ThermFlags {
         self.flags
     }
 }
@@ -327,7 +320,7 @@ mod tests {
         let mut th = WindingTherm::new();
         assert_eq!(th.update(RAW_25, [0; 2], &CFG), 2500);
         assert_eq!(th.update(RAW_25, [277 * 277, 0], &CFG), 2500 + 1222);
-        assert_eq!((th.t_ntc_cc(), th.flags()), (2500, 0));
+        assert_eq!((th.t_ntc_cc(), th.flags()), (2500, ThermFlags::empty()));
         assert_eq!(rise_cc(76729, 1044), 1222);
         assert_eq!(rise_cc(1 << 16, 1), 1);
     }
@@ -353,7 +346,7 @@ mod tests {
             ..two
         };
         assert_eq!(th.update(RAW_25, [sq, sq], &body_only), 2500 + 3863);
-        assert_eq!(th.flags(), 0);
+        assert_eq!(th.flags(), ThermFlags::empty());
     }
 
     /// The warm factor is the copper's fractional resistance rise on the
@@ -449,7 +442,7 @@ mod tests {
                         t_cc: 0,
                         t_ntc_cc,
                         rise_cc,
-                        flags: 0,
+                        flags: ThermFlags::empty(),
                     };
                     let got = th.r_hat_q12(r_q12);
                     let d = t_ntc_cc as i32 - R_REF_CC + rise_cc.min(RISE_FEEDBACK_MAX_CC) as i32;
@@ -477,8 +470,8 @@ mod tests {
             rise_cc: RISE_FEEDBACK_MAX_CC,
             flags,
         };
-        for flags in [flag::UNSET, flag::NTC_FAULT] {
-            assert_eq!(flagged(flags).r_hat_q12(3725), 3725, "{flags}");
+        for flags in [ThermFlags::UNSET, ThermFlags::NTC_FAULT] {
+            assert_eq!(flagged(flags).r_hat_q12(3725), 3725, "{flags:?}");
         }
     }
 
@@ -593,19 +586,22 @@ mod tests {
     fn unset_reads_the_sentinel_and_a_curve_without_a_gain_reads_the_ntc() {
         let mut th = WindingTherm::new();
         assert_eq!(th.t_cc(), UNSET_CC);
-        assert_eq!(th.flags(), flag::UNSET);
+        assert_eq!(th.flags(), ThermFlags::UNSET);
         let no_curve = ThermCfg {
             ntc: NtcCfg::default(),
             ..CFG
         };
         assert_eq!(th.update(RAW_25, [76729; 2], &no_curve), UNSET_CC);
-        assert_eq!((th.t_ntc_cc(), th.flags()), (0, flag::UNSET));
+        assert_eq!((th.t_ntc_cc(), th.flags()), (0, ThermFlags::UNSET));
         let no_rise = ThermCfg {
             rise_q016: 0,
             ..CFG
         };
         assert_eq!(th.update(RAW_25, [76729; 2], &no_rise), 2500);
-        assert_eq!((th.t_ntc_cc(), th.flags(), th.warm_q16()), (2500, 0, 0));
+        assert_eq!(
+            (th.t_ntc_cc(), th.flags(), th.warm_q16()),
+            (2500, ThermFlags::empty(), 0)
+        );
         assert_eq!(th.update(RAW_25, [76729, 0], &CFG), 3722);
         assert_eq!(th.update(RAW_25, [76729; 2], &no_curve), UNSET_CC);
         assert_eq!(th.t_ntc_cc(), 2500, "the last conversion stands");
@@ -622,7 +618,11 @@ mod tests {
         th.update(RAW_25, [76729, 0], &CFG);
         for raw in [0, 1, 8, 4087, 4094, 4095] {
             assert_eq!(th.update(raw, [76729, 0], &CFG), NTC_FAULT_CC, "{raw}");
-            assert_eq!((th.flags(), th.warm_q16()), (flag::NTC_FAULT, 0), "{raw}");
+            assert_eq!(
+                (th.flags(), th.warm_q16()),
+                (ThermFlags::NTC_FAULT, 0),
+                "{raw}"
+            );
         }
         assert_eq!(th.t_ntc_cc(), 2500, "the last conversion stands");
         let no_curve = ThermCfg {
@@ -630,10 +630,10 @@ mod tests {
             ..CFG
         };
         assert_eq!(th.update(0, [0; 2], &no_curve), NTC_FAULT_CC);
-        assert_eq!(th.flags(), flag::NTC_FAULT);
+        assert_eq!(th.flags(), ThermFlags::NTC_FAULT);
         assert_ne!(th.update(9, [0; 2], &CFG), NTC_FAULT_CC);
         assert_ne!(th.update(4086, [0; 2], &CFG), NTC_FAULT_CC);
-        assert_eq!(th.flags(), 0);
+        assert_eq!(th.flags(), ThermFlags::empty());
     }
 
     /// A curve that reads outside -40..150 C is a wrong curve: the fault
@@ -650,13 +650,39 @@ mod tests {
         let mut th = WindingTherm::new();
         assert_eq!(th.update(RAW_25, [0; 2], &steep), 2500);
         assert_eq!(th.update(1000, [0; 2], &steep), NTC_FAULT_CC, "hot side");
-        assert_eq!(th.flags(), flag::NTC_FAULT);
+        assert_eq!(th.flags(), ThermFlags::NTC_FAULT);
         assert_eq!(th.update(3500, [0; 2], &steep), NTC_FAULT_CC, "cold side");
         assert_ne!(
             th.update(3500, [0; 2], &CFG),
             NTC_FAULT_CC,
             "the right curve reads it"
         );
-        assert_eq!(th.flags(), 0);
+        assert_eq!(th.flags(), ThermFlags::empty());
+    }
+
+    /// A curve so steep that the conversion leaves an i16 is a wrong curve
+    /// too: it reads the fault value, over every cutoff, and never UNSET,
+    /// which sits under them.
+    #[test]
+    fn a_curve_that_overflows_is_a_wrong_curve_not_unset() {
+        for k1_q88 in [i16::MAX, i16::MIN] {
+            let steep = ThermCfg {
+                ntc: NtcCfg { k1_q88, ..NTC },
+                ..CFG
+            };
+            let mut th = WindingTherm::new();
+            for raw in [200, 3900] {
+                assert_eq!(
+                    ntc_cc(raw, &steep.ntc).map(i16::unsigned_abs),
+                    Some(i16::MAX as u16)
+                );
+                assert_eq!(
+                    th.update(raw, [0; 2], &steep),
+                    NTC_FAULT_CC,
+                    "{k1_q88} {raw}"
+                );
+                assert_eq!(th.flags(), ThermFlags::NTC_FAULT);
+            }
+        }
     }
 }

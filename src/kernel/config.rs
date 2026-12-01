@@ -19,40 +19,39 @@ use crate::{ControlTable, Shared};
 /// The kernel's inputs in the table: CONFIG from the physical stops on,
 /// CALIB up to its thermal block, one run across the region boundary.
 pub const SPAN_START: u16 = config_addr::pos_phys::POS_MIN_PHYS_COUNTS;
-pub const SPAN_END: u16 = calib_addr::thermal::TH_RISE_Q016 + CalibThermal::CT_SIZE;
+pub const SPAN_END: u16 = calib_addr::thermal::TH_RISE_Q016 + size_of::<CalibThermal>() as u16;
 const SPAN_WORDS: usize = (SPAN_END - SPAN_START) as usize / 4;
 
-/// The physics belt's mode bits (`KernelConfig::belt`): bit `mode as u8`.
+/// The physics belt (`KernelConfig::belt`): the modes it refuses, bit
+/// `mode as u8`, as `refused_modes` publishes them.
 pub mod belt {
-    use crate::regions::control::Mode;
-
-    const fn bit(mode: Mode) -> u8 {
-        1 << mode as u8
-    }
+    use crate::regions::telemetry::ModeSet;
 
     /// A zero Ke: the boxcar yields nothing, the current loop decouples
     /// nothing.
-    pub const KE_UNSET: u8 = bit(Mode::Velocity) | bit(Mode::Position);
+    pub const KE_UNSET: ModeSet = ModeSet::VELOCITY.union(ModeSet::POSITION);
     /// An unset current cap or speed ceiling: every closed mode clamps
     /// against both.
-    pub const LIMITS_UNSET: u8 = bit(Mode::Current) | KE_UNSET;
+    pub const LIMITS_UNSET: ModeSet = ModeSet::CURRENT.union(KE_UNSET);
 
     /// The belt on the constants a loop would run on, as the table holds
     /// them: both Ke, the current cap and the speed ceiling. A host that
     /// models the servo derives `refused_modes` through this.
     #[inline(always)]
-    pub const fn of(recip_ke_q610: u16, ke_vpc_q412: u16, cap: u16, ceiling: u16) -> u8 {
+    pub const fn of(recip_ke_q610: u16, ke_vpc_q412: u16, cap: u16, ceiling: u16) -> ModeSet {
         let ke_unset = recip_ke_q610 == 0 || ke_vpc_q412 == 0;
         let limits_unset = cap == 0 || ceiling == 0;
-        (ke_unset as u8 * KE_UNSET) | (limits_unset as u8 * LIMITS_UNSET)
+        ModeSet::from_bits_retain(
+            (ke_unset as u8 * KE_UNSET.bits()) | (limits_unset as u8 * LIMITS_UNSET.bits()),
+        )
     }
 
     /// Whether `belt` refuses `mode`: one shift, no mode match. The
     /// experiment image runs OpenLoop alone and refuses nothing.
     #[cfg(not(feature = "experiment"))]
     #[inline(always)]
-    pub fn refuses(belt: u8, mode: Mode) -> bool {
-        (belt >> mode as u8) & 1 != 0
+    pub fn refuses(belt: ModeSet, mode: crate::regions::control::Mode) -> bool {
+        (belt.bits() >> mode as u8) & 1 != 0
     }
 }
 
@@ -77,9 +76,9 @@ pub struct KernelConfig {
     /// The physics belt: bit `mode as u8` set refuses that mode
     /// (`belt::refuses`). A zero Ke refuses Velocity and Position, an unset
     /// current cap or speed ceiling every closed mode.
-    pub belt: u8,
-    /// `limit_flags`' `UNSET` bit while a limit is unset, else 0.
-    pub unset_flag: u8,
+    pub belt: crate::regions::telemetry::ModeSet,
+    /// `limit_flags`' `UNSET` bit while a limit is unset, else empty.
+    pub unset_flag: limits::LimitFlags,
     /// The leak shifts for `thermal_tau_s` and `thermal_tau2_s`
     /// (`limits::tau_shift`).
     tau_shift: u8,
@@ -165,7 +164,7 @@ impl KernelConfig {
             motor: CalibMotor::new(),
             calib_thermal: CalibThermal::new(),
             belt: belt::KE_UNSET | belt::LIMITS_UNSET,
-            unset_flag: limits::flag::UNSET,
+            unset_flag: limits::LimitFlags::UNSET,
             tau_shift: 0,
             tau2_shift: 0,
             i_window_min_ticks: 0,
@@ -224,7 +223,9 @@ impl KernelConfig {
         let (cap, ceiling) = (lim.current_limit_counts, lp.speed_ceiling_cps);
         self.belt = belt::of(m.recip_ke_q610, m.ke_vpc_q412, cap, ceiling);
         let limits_unset = cap == 0 || ceiling == 0;
-        self.unset_flag = limits_unset as u8 * limits::flag::UNSET;
+        self.unset_flag = limits::LimitFlags::from_bits_retain(
+            limits_unset as u8 * limits::LimitFlags::UNSET.bits(),
+        );
         // Resolved here, so the tick tests nothing. While a limit is unset
         // the belt refuses every closed mode at the CONTROL ahead of any
         // phase that reads these (`unset_limits_never_reach_a_closed_tick`):

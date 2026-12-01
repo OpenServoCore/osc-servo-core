@@ -48,7 +48,7 @@ impl Medium {
         let inj = &self.ctl.inject;
         self.inj_on = streaming
             && self.deadman.loaded()
-            && self.limit_flags & !limits::flag::PERMIT == 0
+            && (self.limit_flags - limits::LimitFlags::PERMIT).is_empty()
             && inj.bench_inject_accel_q88 != 0
             && inj.bench_inject_half_periods != 0;
     }
@@ -112,7 +112,7 @@ impl Medium {
         // motor. It reads the configuration as taken, so a live write of 0
         // into a running loop stops it here too.
         if life.torque_enable && belt::refuses(cfg.belt, life.mode) {
-            faults.raise(faults::BIT_CONFIG, faults::CODE_CONFIG);
+            faults.raise(faults::FaultFlags::CONFIG, faults::FaultCode::Config);
         }
     }
 
@@ -126,7 +126,7 @@ impl Medium {
         fast: &mut Fast,
         cmd: &Command,
     ) {
-        let run = self.ctl.life.torque_enable && faults.mask() == 0;
+        let run = self.ctl.life.torque_enable && faults.mask().is_empty();
         if run != (self.life != Life::Off) {
             self.run_edge(run, raw_pos, cfg, shared, fast);
         }
@@ -142,7 +142,7 @@ impl Medium {
     /// at its clamped goal, or the current loop.
     pub(in crate::kernel) fn drive(&self, cfg: &KernelConfig, faults: &FaultLatch) -> Drive {
         let life = &self.ctl.life;
-        if !life.torque_enable || faults.mask() != 0 {
+        if !life.torque_enable || !faults.mask().is_empty() {
             return Drive::Off;
         }
         match life.mode {

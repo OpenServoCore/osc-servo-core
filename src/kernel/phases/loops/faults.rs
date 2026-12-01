@@ -5,51 +5,36 @@
 
 use crate::kernel::DECIM_MED;
 
-pub const BIT_OVER_CURRENT: u8 = 1 << 0;
-pub const BIT_OVER_TEMP: u8 = 1 << 1;
-pub const BIT_STALL: u8 = 1 << 2;
-pub const BIT_POSITION_ERROR: u8 = 1 << 3;
-pub const BIT_SENSOR: u8 = 1 << 4;
-/// The configuration leaves the mode unusable (`config`, code 7): raised
-/// by the belt (`kernel::config::belt`) on every tick a mode runs on the
-/// constants it refuses (a zero Ke under Velocity or Position, an unset
-/// limit under any closed mode); raised on use, never on state alone.
-/// `refused_modes` shows the refusal before any enable.
-pub const BIT_CONFIG: u8 = 1 << 6;
-/// The bus fell silent under torque for `bus_deadman_ticks`: the host-loss
-/// guard (kernel sec 2.7).
-pub const BIT_DEADMAN: u8 = 1 << 7;
-
-/// `fault_code` values: bit index + 1 through `CODE_CONFIG`; 0 = no fault
-/// since the last ack. Bit 5 and code 6 stay unassigned, as does 8:
-/// captures of record hold the config fault as 7 and the dead-man as 9.
-pub const CODE_NONE: u8 = 0;
-pub const CODE_OVER_CURRENT: u8 = 1;
-pub const CODE_OVER_TEMP: u8 = 2;
-pub const CODE_STALL: u8 = 3;
-pub const CODE_POSITION_ERROR: u8 = 4;
-pub const CODE_SENSOR: u8 = 5;
-pub const CODE_CONFIG: u8 = 7;
-pub const CODE_DEADMAN: u8 = 9;
+/// The faults (`fault_flags`, `fault_code`) are the table's
+/// [`FaultFlags`] and [`FaultCode`]. The belt (`kernel::config::belt`)
+/// raises [`FaultCode::Config`] on every tick a mode runs on the constants
+/// it refuses (a zero Ke under Velocity or Position, an unset limit under
+/// any closed mode): raised on use, never on state alone, and
+/// `refused_modes` shows the refusal before any enable. The dead-man
+/// ([`FaultCode::Deadman`]) is the host-loss guard (kernel sec 2.7).
+pub use crate::regions::telemetry::{FaultCode, FaultFlags};
 
 /// Latched mask + the LATEST newly-latched kind (`fault_code`). Re-raising
 /// an already-set bit does not touch the code, so a persisting first fault
 /// cannot mask a later second one.
 pub struct FaultLatch {
-    mask: u8,
-    last_code: u8,
+    mask: FaultFlags,
+    last_code: FaultCode,
 }
 
 impl FaultLatch {
     pub const fn new() -> Self {
         Self {
-            mask: 0,
-            last_code: CODE_NONE,
+            mask: FaultFlags::empty(),
+            last_code: FaultCode::None,
         }
     }
 
-    pub fn raise(&mut self, bit: u8, code: u8) {
-        if self.mask & bit == 0 {
+    /// Latches `bit`; `code` (the bit's `FaultCode::flag`) moves only when
+    /// the bit was clear.
+    pub fn raise(&mut self, bit: FaultFlags, code: FaultCode) {
+        debug_assert!(code.flag() == bit);
+        if !self.mask.intersects(bit) {
             self.mask |= bit;
             self.last_code = code;
         }
@@ -57,15 +42,15 @@ impl FaultLatch {
 
     /// Ack (torque_enable 0->1): mask and code both clear.
     pub fn clear(&mut self) {
-        self.mask = 0;
-        self.last_code = CODE_NONE;
+        self.mask = FaultFlags::empty();
+        self.last_code = FaultCode::None;
     }
 
-    pub fn mask(&self) -> u8 {
+    pub fn mask(&self) -> FaultFlags {
         self.mask
     }
 
-    pub fn code(&self) -> u8 {
+    pub fn code(&self) -> FaultCode {
         self.last_code
     }
 }
@@ -183,20 +168,22 @@ mod tests {
 
     #[test]
     fn latch_latest_code_first_bit_wins_nothing() {
+        use FaultCode as C;
+        use FaultFlags as F;
         let mut l = FaultLatch::new();
-        assert_eq!((l.mask(), l.code()), (0, CODE_NONE));
-        l.raise(BIT_OVER_CURRENT, CODE_OVER_CURRENT);
-        assert_eq!((l.mask(), l.code()), (BIT_OVER_CURRENT, CODE_OVER_CURRENT));
+        assert_eq!((l.mask(), l.code()), (F::empty(), C::None));
+        l.raise(F::OVER_CURRENT, C::OverCurrent);
+        assert_eq!((l.mask(), l.code()), (F::OVER_CURRENT, C::OverCurrent));
         // re-raise of a set bit: code untouched
-        l.raise(BIT_OVER_CURRENT, CODE_OVER_CURRENT);
-        l.raise(BIT_STALL, CODE_STALL);
-        assert_eq!(l.mask(), BIT_OVER_CURRENT | BIT_STALL);
-        assert_eq!(l.code(), CODE_STALL);
+        l.raise(F::OVER_CURRENT, C::OverCurrent);
+        l.raise(F::STALL, C::Stall);
+        assert_eq!(l.mask(), F::OVER_CURRENT | F::STALL);
+        assert_eq!(l.code(), C::Stall);
         // persisting first fault does not clobber the latest latch
-        l.raise(BIT_OVER_CURRENT, CODE_OVER_CURRENT);
-        assert_eq!(l.code(), CODE_STALL);
+        l.raise(F::OVER_CURRENT, C::OverCurrent);
+        assert_eq!(l.code(), C::Stall);
         l.clear();
-        assert_eq!((l.mask(), l.code()), (0, CODE_NONE));
+        assert_eq!((l.mask(), l.code()), (F::empty(), C::None));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use portable_atomic::{AtomicU8, AtomicU16, Ordering};
 use crate::ControlTableCell;
 use crate::persist::ConfigStore;
 use crate::pos_lut::POINTS;
-use crate::regions::TelemetryTick;
 use crate::regions::control::addr::lifecycle::STALL_PERMIT;
+use crate::regions::telemetry::TelemetryTick;
 use crate::sensor_frame::Frame;
 
 #[repr(C)]
@@ -34,10 +34,10 @@ pub struct Shared {
     /// not taken. Dispatch is the sole writer.
     config_seq: AtomicU8,
     /// The factory UID, silicon ID zero-padded to the 16-byte wire field
-    /// (osc-native sec 9.2) -- internal identity, not a table register; MGMT ENUM
+    /// (protocol sec 8.2) -- internal identity, not a table register; MGMT ENUM
     /// is its only wire reader.
     uid: SyncUnsafeCell<[u8; UID_LEN]>,
-    /// The sec 9.4 persistence store; MGMT SAVE/FACTORY are its only callers
+    /// The protocol sec 8.4 persistence store; MGMT SAVE/FACTORY are its only callers
     /// (cold path -- `dyn` costs nothing that matters here).
     store: SyncUnsafeCell<Option<&'static dyn ConfigStore>>,
     /// The position table (`pos_lut` module), all-zero = identity; the CONTROL
@@ -102,7 +102,7 @@ impl Shared {
     }
 
     /// A committed set landing `mode` at a value other than the mode in force
-    /// first puts every goal at rest (protocol sec 5.7): duty, current and
+    /// first puts every goal at rest: duty, current and
     /// velocity at 0, position at the estimate rounded to the count, inside
     /// the physical stops. The set's own goals land after, over these. Bus
     /// dispatch only, ahead of the store, so no medium tick reads the new
@@ -234,7 +234,7 @@ impl Shared {
         unsafe { *self.uid.get() = uid };
     }
 
-    /// Stable-address borrow: ENUM replies stream straight from it (sec 4.2).
+    /// Stable-address borrow: ENUM replies stream straight from it (transport sec 4).
     pub fn uid(&self) -> &[u8; UID_LEN] {
         // SAFETY: written only by `seed_uid` pre-IRQ; read-only afterward.
         unsafe { &*self.uid.get() }
@@ -247,7 +247,7 @@ impl Shared {
         unsafe { *self.store.get() = Some(store) };
     }
 
-    /// The sec 9.4 store; `None` until seeded (dispatch answers `hardware`).
+    /// The protocol sec 8.4 store; `None` until seeded (dispatch answers `hardware`).
     pub fn store(&self) -> Option<&'static dyn ConfigStore> {
         // SAFETY: written only by `seed_store` pre-IRQ; read-only afterward.
         unsafe { *self.store.get() }

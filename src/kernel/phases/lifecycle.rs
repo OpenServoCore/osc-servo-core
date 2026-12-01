@@ -141,7 +141,7 @@ impl Medium {
     /// runs out (`rest` here empties it), so at rest it reads the pot
     /// observer (+-hundreds c/s of noise); left running, the PI integrates
     /// that phantom error until i_ref pins at the current limit, and
-    /// pinned + slow false-trips the stall detector (bench: CODE_STALL a
+    /// pinned + slow false-trips the stall detector (bench: `FaultCode::Stall` a
     /// few seconds into a clean hold). The standing part stays: it is the
     /// boxcar's level over the observer, which the motor carries from one
     /// push to the next, and cleared at every park it never forms in slow

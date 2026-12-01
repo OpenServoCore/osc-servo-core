@@ -7,16 +7,16 @@ use heapless::Vec;
 
 use osc_protocol::FrameBytes;
 use osc_protocol::wire::{MgmtOp, ResultCode};
-use osc_servo_abi::table::telemetry::STATUS_FLAG_UNSAVED;
+use osc_servo_abi::table::telemetry::{FaultFlags, StatusFlags};
 
-use crate::regions::config::BaudRate;
+use crate::BaudRate;
 use crate::regions::{CONTROL_BASE_ADDR, PROFILE_BASE_ADDR, PROFILE_REGION_SIZE};
 use crate::services::bus::Dispatcher;
 use crate::tel::{Chunk, Chunks};
 use crate::traits::{
     Dispatch, Dispatched, Payload, Reboot, Reply, Request, RequestCtx, SendError, Status,
 };
-use crate::{ControlTableCell, Shared, StagedWrites};
+use crate::{Shared, StagedWrites};
 
 /// One recorded `send_status` call.
 struct Sent {
@@ -31,7 +31,7 @@ struct FakeReply {
     gather_spans: usize,
     staged_id: Option<u8>,
     /// `set_id` value, plus the send count at that instant -- ASSIGN must
-    /// apply the id BEFORE its ack so the ack leaves from the new id (sec 9.2).
+    /// apply the id BEFORE its ack so the ack leaves from the new id (protocol sec 8.2).
     set_id: Option<(u8, usize)>,
     staged_baud: Option<BaudRate>,
     response_deadline: Option<u16>,
@@ -136,12 +136,7 @@ impl Reply for FakeReply {
 /// Dispatch one request and deliver a PASS verdict -- the common whole-exchange
 /// shape (dispatch stages effects; the verdict commit promotes a staged table
 /// effect, exactly as the bus does after a clean CRC).
-fn go(
-    shared: &Shared,
-    staged: &mut StagedWrites<ControlTableCell>,
-    req: Request<'_>,
-    may_reply: bool,
-) -> FakeReply {
+fn go(shared: &Shared, staged: &mut StagedWrites, req: Request<'_>, may_reply: bool) -> FakeReply {
     let mut reply = FakeReply::new();
     let mut pending = None;
     let mut d = Dispatcher::new(shared, staged, &mut pending);
@@ -220,8 +215,8 @@ fn read_count_zero_rejects_range() {
 
 #[test]
 fn read_odd_addr_serves_bytes() {
-    // sec 5: any read address is legal -- odd-addressed spans stage through the
-    // chip CRC provider's copy path (sec 3.2); dispatch is parity-blind.
+    // protocol sec 4: any read address is legal -- odd-addressed spans stage through the
+    // chip CRC provider's copy path; dispatch is parity-blind.
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
     let reply = go(
@@ -279,9 +274,13 @@ fn read_silent_when_may_reply_false() {
     assert_eq!(reply.count(), 0);
 }
 
-// --- Profile read (sec 5.2) ---------------------------------------------------
+// --- Profile read (protocol sec 4.2) ------------------------------------------
 
-use crate::regions::profile::span_word;
+use crate::regions::profile::SpanWord;
+
+fn span_word(addr: u16, count: u8) -> u16 {
+    SpanWord::new(addr, count).unwrap().to_bits()
+}
 
 /// Slot 0 -> two spans: model_number (2 B at 0x000) and comms id (1 B).
 fn seed_profile_slot0(shared: &Shared) {
@@ -311,7 +310,7 @@ fn profile_read_skips_disabled_words() {
     shared.table.with_table_mut(|t| {
         t.identity.common.model_number = 0xABCD;
         // Hole at word 0 and word 2: disabled words are skipped, not
-        // terminators (sec 5.2).
+        // terminators (protocol sec 4.2).
         t.profile.slots.profile_words[1] = span_word(0, 1);
         t.profile.slots.profile_words[3] = span_word(1, 1);
     });
@@ -486,7 +485,7 @@ fn the_current_terms_are_refused_over_their_bound() {
     );
 }
 
-/// osc separates write from persistence (sec 9.4): config writes are never
+/// osc separates write from persistence (protocol sec 8.4): config writes are never
 /// torque-gated -- only MGMT SAVE is.
 #[test]
 fn write_config_allowed_with_torque_on() {
@@ -659,7 +658,7 @@ fn mgmt_reboot_acks_and_stages_the_app() {
     let reply = go(
         &shared,
         &mut staged,
-        reboot_req(&[osc_protocol::frame::Reboot::MODE_APP]),
+        reboot_req(&[osc_protocol::frame::REBOOT_MODE_APP]),
         true,
     );
     assert_eq!(reply.last().result, ResultCode::Ok);
@@ -674,7 +673,7 @@ fn mgmt_reboot_stages_without_ack_when_silent() {
     let reply = go(
         &shared,
         &mut staged,
-        reboot_req(&[osc_protocol::frame::Reboot::MODE_APP]),
+        reboot_req(&[osc_protocol::frame::REBOOT_MODE_APP]),
         false,
     );
     assert_eq!(reply.count(), 0);
@@ -686,7 +685,7 @@ fn mgmt_reboot_into_the_bootloader_stages_the_named_rate() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
     let args = [
-        osc_protocol::frame::Reboot::MODE_BOOTLOADER,
+        osc_protocol::frame::REBOOT_MODE_BOOTLOADER,
         BaudRate::B1000000.as_idx(),
     ];
     let reply = go(&shared, &mut staged, reboot_req(&args), true);
@@ -725,7 +724,7 @@ fn mgmt_wrapped_enum_assign_reply_instruction() {
     }
 }
 
-// --- Save / Factory (sec 9.4/sec 9.5) ---------------------------------------------
+// --- Save / Factory (protocol sec 8.4/sec 8.5) ------------------------------------
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -763,12 +762,12 @@ impl ConfigStore for FakeStore {
         if self.fail.load(Ordering::Relaxed) {
             return Err(StoreError);
         }
-        let mut crc = osc_protocol::crc::osc_crc_continue(
-            osc_protocol::crc::osc_crc_continue(osc_protocol::crc::osc_crc(config), profile),
+        let mut crc = osc_protocol::crc::update(
+            osc_protocol::crc::update(osc_protocol::crc::checksum(config), profile),
             calib,
         );
         for c in lut {
-            crc = osc_protocol::crc::osc_crc_continue(crc, &c.to_le_bytes());
+            crc = osc_protocol::crc::update(crc, &c.to_le_bytes());
         }
         self.saved_crc.store(crc as u32, Ordering::Relaxed);
         self.saves.fetch_add(1, Ordering::Relaxed);
@@ -794,7 +793,7 @@ fn mgmt_req(op: MgmtOp) -> Request<'static> {
 fn dirty(shared: &Shared) -> u8 {
     shared
         .table
-        .with_table(|t| t.telemetry.common.status_flags & STATUS_FLAG_UNSAVED)
+        .with_table(|t| (t.telemetry.common.status_flags & StatusFlags::UNSAVED).bits())
 }
 
 /// CRC fingerprint of the live persisted regions, mirroring FakeStore::save.
@@ -810,13 +809,13 @@ fn table_crc(shared: &Shared) -> u32 {
     shared.table.read(CONFIG_BASE_ADDR, &mut config).unwrap();
     shared.table.read(PROFILE_BASE_ADDR, &mut profile).unwrap();
     shared.table.read(CALIB_BASE_ADDR, &mut calib).unwrap();
-    let mut crc = osc_protocol::crc::osc_crc_continue(
-        osc_protocol::crc::osc_crc_continue(osc_protocol::crc::osc_crc(&config), &profile),
+    let mut crc = osc_protocol::crc::update(
+        osc_protocol::crc::update(osc_protocol::crc::checksum(&config), &profile),
         &calib,
     );
     shared.with_pos_lut(|k| {
         for c in &k[..INTERVALS] {
-            crc = osc_protocol::crc::osc_crc_continue(crc, &c.to_le_bytes());
+            crc = osc_protocol::crc::update(crc, &c.to_le_bytes());
         }
     });
     crc as u32
@@ -829,6 +828,7 @@ fn table_crc(shared: &Shared) -> u32 {
 fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
     use crate::ControlTable;
     use control_table::RegisterFile;
+    use osc_servo_abi::units::{DividerTap, ShuntChain};
     let shared = Shared::new();
     shared.table.seed_config_defaults(
         &crate::ConfigDefaults {
@@ -837,13 +837,18 @@ fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
             id: 1,
             ..Default::default()
         },
-        &crate::ProtectionSeed::from_chain(
+        &crate::board::protection_seed(
             &crate::test_support::TEST_PROTECTION,
-            60,
-            14_884,
-            3300,
-            6_400,
-            1_600,
+            &ShuntChain {
+                shunt_r_mohm: 60,
+                gain_milli: 14_884,
+                vdd_mv: 3300,
+            },
+            &DividerTap {
+                top_ohm: 6_400,
+                bot_ohm: 1_600,
+                vdd_mv: 3300,
+            },
         ),
     );
     shared.table.with_table_mut(|t| {
@@ -856,7 +861,7 @@ fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
     for f in ControlTable::FIELDS.iter().filter(|f| f.writable) {
         shared
             .table
-            .with_table_mut(|t| t.telemetry.common.status_flags &= !STATUS_FLAG_UNSAVED);
+            .with_table_mut(|t| t.telemetry.common.status_flags -= StatusFlags::UNSAVED);
         let mut buf = [0u8; 64];
         let held = &mut buf[..f.width as usize];
         shared.table.read(f.addr, held).unwrap();
@@ -894,7 +899,7 @@ fn a_write_to_vdd_mv_is_refused() {
     assert_eq!(dirty(&shared), 0);
 }
 
-fn write_at(shared: &Shared, staged: &mut StagedWrites<ControlTableCell>, addr: u16, data: &[u8]) {
+fn write_at(shared: &Shared, staged: &mut StagedWrites, addr: u16, data: &[u8]) {
     let reply = go(
         shared,
         staged,
@@ -1069,7 +1074,7 @@ fn a_calib_write_or_a_table_commit_marks_unsaved() {
         t.calib.pot.raw_max = 3800;
     });
     let mut staged = StagedWrites::new();
-    let save = |shared: &Shared, staged: &mut StagedWrites<ControlTableCell>| {
+    let save = |shared: &Shared, staged: &mut StagedWrites| {
         go(shared, staged, mgmt_req(MgmtOp::Save), true);
         assert_eq!(dirty(shared), 0);
     };
@@ -1114,7 +1119,7 @@ fn held_write_marks_dirty_at_commit_not_before() {
     assert_eq!(dirty(&shared), 1);
 }
 
-// --- Enumerate / Assign (sec 9.2) ----------------------------------------------
+// --- Enumerate / Assign (protocol sec 8.2) -------------------------------------
 
 const UID: [u8; 16] = [0xA5, 0x5A, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0xF0];
 
@@ -1191,11 +1196,11 @@ fn assign_matching_uid_sets_id_before_ack() {
     );
     assert_eq!(reply.last().result, ResultCode::Ok);
     // The id applies immediately and BEFORE the ack stages, so the ack
-    // already leaves from the new id (sec 9.2).
+    // already leaves from the new id (protocol sec 8.2).
     assert_eq!(reply.set_id, Some((42, 0)));
     assert_eq!(reply.staged_id, None, "immediate, not deferred");
     // Mirrored into the config table so a later SAVE persists it -- which
-    // also marks modified-since-save (sec 9.4).
+    // also marks modified-since-save (protocol sec 8.4).
     assert_eq!(shared.table.with_table(|t| t.config.common.id), 42);
     assert_eq!(dirty(&shared), 1);
     assert_eq!(shared.config_seq(), 0, "the kernel reads no id");
@@ -1284,7 +1289,7 @@ fn alert_bit_set_when_fault_flags_nonzero() {
     let shared = Shared::new();
     shared
         .table
-        .with_table_mut(|t| t.telemetry.common.fault_flags = 0x04);
+        .with_table_mut(|t| t.telemetry.common.fault_flags = FaultFlags::STALL);
     let mut staged = StagedWrites::new();
     let reply = go(&shared, &mut staged, Request::Ping, true);
     assert!(reply.last().alert);
@@ -1314,7 +1319,7 @@ fn write(addr: u16, data: &[u8], hold: bool) -> Request<'_> {
 /// mirrors the bus rebuilding one per wake.
 fn disp<'a>(
     shared: &'a Shared,
-    staged: &'a mut StagedWrites<ControlTableCell>,
+    staged: &'a mut StagedWrites,
     pending: &'a mut Option<crate::services::bus::PendingWrite>,
 ) -> Dispatcher<'a> {
     Dispatcher::new(shared, staged, pending)
@@ -1402,17 +1407,17 @@ fn write_validation_reject_nacks_nothing_staged() {
 
 /// Fill the staging data buffer to capacity with checked writes: PROFILE's
 /// 64 bytes, staged back as they stand. Returns the filler's entry count.
-fn fill_staging(shared: &Shared, staged: &mut StagedWrites<ControlTableCell>) -> usize {
-    use control_table::{RegisterFile, STAGE_DATA_CAP};
+fn fill_staging(shared: &Shared, staged: &mut StagedWrites) -> usize {
+    use control_table::RegisterFile;
     let mut words = [0u8; PROFILE_REGION_SIZE as usize];
     shared.table.read(PROFILE_BASE_ADDR, &mut words).unwrap();
-    for _ in 0..STAGE_DATA_CAP / words.len() {
+    for _ in 0..crate::STAGE_BYTES / words.len() {
         shared
             .table
             .stage(PROFILE_BASE_ADDR, &words, staged)
             .unwrap();
     }
-    staged.iter_all().count()
+    staged.iter().count()
 }
 
 #[test]
@@ -1433,7 +1438,7 @@ fn held_write_staging_full_nacks_busy_nothing_staged() {
     assert_eq!(reply.last().result, ResultCode::Busy);
     assert!(pending.is_none());
     // Nothing staged on top: only the pre-existing filler entries remain.
-    assert_eq!(staged.iter_all().count(), filler);
+    assert_eq!(staged.iter().count(), filler);
 }
 
 /// A plain write commits from its request bytes, so held entries filling the
@@ -1462,7 +1467,7 @@ fn plain_write_needs_no_staging_room() {
             .with_table(|t| t.control.lifecycle.goal_velocity),
         7
     );
-    assert_eq!(staged.iter_all().count(), filler);
+    assert_eq!(staged.iter().count(), filler);
 }
 
 #[test]
@@ -1640,7 +1645,7 @@ fn hooks_fire_on_real_commit() {
 /// a PASS verdict into the caller's recording reply.
 fn pass(
     shared: &Shared,
-    staged: &mut StagedWrites<ControlTableCell>,
+    staged: &mut StagedWrites,
     pending: &mut Option<crate::services::bus::PendingWrite>,
     reply: &mut FakeReply,
     req: Request<'_>,
@@ -1934,7 +1939,7 @@ fn a_common_block_write_leaves_the_kernel_configuration_alone() {
         let c = &t.config;
         assert_eq!(
             (c.common.baud_rate_idx, c.common.response_deadline_us),
-            (1, 100)
+            (BaudRate::B1000000, 100)
         );
         assert_eq!(c.common.id, 42);
     });

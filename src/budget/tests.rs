@@ -451,7 +451,7 @@ fn rows_flag_only_a_component_over_its_budget() {
 #[test]
 fn a_slower_rate_budgets_its_longer_law_break() {
     assert_eq!(spin_extra(BUDGET_BAUD_HZ), 0);
-    assert_eq!(spin_extra(1_000_000), LAW_BREAK_BIT_TIMES * (48 - 16));
+    assert_eq!(spin_extra(1_000_000), BREAK_BIT_TIMES * (48 - 16));
     let mut b = BusProbe::ZERO;
     b.mark_break();
     b.body(1, 1, 0, Body::BreakWake);

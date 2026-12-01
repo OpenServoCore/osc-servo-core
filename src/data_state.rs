@@ -1,6 +1,6 @@
 //! Data state: what boot made of the persisted images, and the main-loop
 //! job a position table COMMIT posts. `status_flags` bits 1 and 2
-//! (`osc_servo_abi::table::telemetry::STATUS_FLAG_*_DEFAULTS`) name each image boot
+//! (`StatusFlags::CONFIG_DEFAULTS`, `CALIB_DEFAULTS`) name each image boot
 //! did not load, as information for the host: no bit refuses a mode. Only
 //! the kernel's belt does (`kernel::config::belt`, on the constants a loop
 //! would run on), and it publishes the modes it refuses in
@@ -13,7 +13,7 @@
 //! generation check, so a write the verdict depends on landing mid-job
 //! leaves the job posted.
 
-use osc_servo_abi::table::telemetry::{STATUS_FLAG_CALIB_DEFAULTS, STATUS_FLAG_CONFIG_DEFAULTS};
+use osc_servo_abi::table::telemetry::StatusFlags;
 
 use crate::regions::calib::addr::pot::{RAW_MAX, RAW_MIN};
 use crate::regions::control::addr::lifecycle::TORQUE_ENABLE;
@@ -46,8 +46,10 @@ pub enum ImageState {
 impl Shared {
     /// Boot publish, after both overlays. Pre-IRQ; sole writer.
     pub fn publish_data_state(&self, config: ImageState, calib: ImageState) {
-        let bits = (config as u8 * STATUS_FLAG_CONFIG_DEFAULTS)
-            | (calib as u8 * STATUS_FLAG_CALIB_DEFAULTS);
+        let bits = StatusFlags::from_bits_retain(
+            (config as u8 * StatusFlags::CONFIG_DEFAULTS.bits())
+                | (calib as u8 * StatusFlags::CALIB_DEFAULTS.bits()),
+        );
         let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
         self.table.set(f, self.table.get(f) | bits);
     }
@@ -123,38 +125,37 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use crate::test_support::WholeTable;
-    use osc_servo_abi::table::telemetry::STATUS_SAVE_CLEARS;
 
     use super::*;
 
-    fn flags(sh: &Shared) -> u8 {
+    fn flags(sh: &Shared) -> StatusFlags {
         sh.table.with_table(|t| t.telemetry.common.status_flags)
     }
 
     #[test]
     fn boot_publish_names_each_image_on_its_defaults() {
         for (config, calib, want) in [
-            (ImageState::Loaded, ImageState::Loaded, 0),
+            (ImageState::Loaded, ImageState::Loaded, StatusFlags::empty()),
             (
                 ImageState::Defaults,
                 ImageState::Defaults,
-                STATUS_FLAG_CONFIG_DEFAULTS | STATUS_FLAG_CALIB_DEFAULTS,
+                StatusFlags::CONFIG_DEFAULTS | StatusFlags::CALIB_DEFAULTS,
             ),
             (
                 ImageState::Defaults,
                 ImageState::Loaded,
-                STATUS_FLAG_CONFIG_DEFAULTS,
+                StatusFlags::CONFIG_DEFAULTS,
             ),
             (
                 ImageState::Loaded,
                 ImageState::Defaults,
-                STATUS_FLAG_CALIB_DEFAULTS,
+                StatusFlags::CALIB_DEFAULTS,
             ),
         ] {
             let sh = Shared::new();
             sh.publish_data_state(config, calib);
             assert_eq!(flags(&sh), want, "{config:?} {calib:?}");
-            assert_eq!(want & !STATUS_SAVE_CLEARS, 0, "SAVE clears them");
+            assert!(StatusFlags::SAVE_CLEARS.contains(want), "SAVE clears them");
         }
     }
 
@@ -167,6 +168,6 @@ mod tests {
             t.calib.motor.ke_vpc_q412 = 0;
         });
         sh.publish_data_state(ImageState::Loaded, ImageState::Loaded);
-        assert_eq!(flags(&sh), 0);
+        assert_eq!(flags(&sh), StatusFlags::empty());
     }
 }

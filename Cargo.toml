@@ -9,7 +9,6 @@ heapless.workspace         = true
 bbqueue.workspace          = true
 portable-atomic.workspace  = true
 critical-section.workspace = true
-bitflags.workspace         = true
 # defmt's macros expand to absolute `::defmt::` paths, so a crate that *invokes*
 # a defmt log macro needs its own dep (osc-log re-exports, but the expansion is
 # resolved here). See osc-log.
@@ -19,6 +18,7 @@ osc-log.workspace       = true
 osc-protocol.workspace  = true
 control-table.workspace = true
 osc-servo-abi.workspace = true
+tinyslice.workspace     = true
 
 [dev-dependencies]
 crc = { workspace = true }

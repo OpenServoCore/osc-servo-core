@@ -39,7 +39,7 @@ impl Medium {
             fault_cfg.sensor_delta_max,
             fault_cfg.sensor_bad_count,
         ) {
-            faults.raise(faults::BIT_SENSOR, faults::CODE_SENSOR);
+            faults.raise(faults::FaultFlags::SENSOR, faults::FaultCode::Sensor);
         }
         // tracking-error persistence: only meaningful with a live profile
         // at full torque. A latched yield sags by design and restarts the
@@ -57,7 +57,10 @@ impl Medium {
             .det
             .pos_err_sample(pos_err_over, fault_cfg.pos_error_time_ticks)
         {
-            faults.raise(faults::BIT_POSITION_ERROR, faults::CODE_POSITION_ERROR);
+            faults.raise(
+                faults::FaultFlags::POSITION_ERROR,
+                faults::FaultCode::PositionError,
+            );
         }
         // after the frame's reads, which `budget::FRAME_DONE` bounds
         fast.prepare_window(cfg.g_arr, vbus_eff);

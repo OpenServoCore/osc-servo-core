@@ -4,18 +4,19 @@
 //! behavior against a crude integer plant.
 
 use super::phases::fast;
-use super::phases::loops::{self, duty_limit, faults, limits};
+use super::phases::loops::{self, duty_limit, limits};
 use super::*;
 use crate::budget::Events;
 use crate::estimator::{FusionObs, OmegaBlend, bemf, bias, omega_blend, pot_current, window};
 use crate::math::q_mul;
-use crate::regions::config::{StallResponse, ms_ticks};
+use crate::regions::config::StallResponse;
 use crate::regions::control::Mode;
-use crate::regions::telemetry::tick_flag;
+use crate::regions::telemetry::{FaultCode, FaultFlags, LimitFlags, ThermFlags, TickFlags};
 use crate::test_support::WholeTable;
 use crate::traits::{ControlIo, Motor, MotorCmd, Sensors, TelStream};
 use crate::{ControlTable, SensorFrame, Shared, TelemetryTick};
 use crate::{adc, pos_lut};
+use osc_servo_abi::units::ms_ticks;
 
 const BIAS: u16 = 2048;
 const ARR: u16 = 1200;
@@ -287,7 +288,11 @@ fn enable_edge_clears_hand_era_tau_d() {
     for _ in 0..200 {
         k.on_scan(frame(1500, BIAS), &sh);
     }
-    assert_eq!(k.faults.mask(), 0, "stale tau_d re-latched STALL");
+    assert_eq!(
+        k.faults.mask(),
+        FaultFlags::empty(),
+        "stale tau_d re-latched STALL"
+    );
     assert!(k.medium.fusion.tau_d_counts().unsigned_abs() < 50);
 }
 
@@ -328,7 +333,7 @@ fn endstop_allows_retreat_from_the_wall() {
         }
     }
     assert!(drove, "retreat from the wall never drove");
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 // --- Stall permit lease ----------------------------------------------------
@@ -535,11 +540,11 @@ mod deadman {
     }
 
     fn drives(k: &K) -> bool {
-        k.faults.mask() == 0 && matches!(k.io.motor.last, Some(MotorCmd::Drive { .. }))
+        k.faults.mask().is_empty() && matches!(k.io.motor.last, Some(MotorCmd::Drive { .. }))
     }
 
     fn lapsed(k: &K) -> bool {
-        k.faults.mask() == faults::BIT_DEADMAN
+        k.faults.mask() == FaultFlags::DEADMAN
             && matches!(k.io.motor.last, Some(MotorCmd::Disabled))
     }
 
@@ -547,7 +552,7 @@ mod deadman {
     /// that tick's write, and the next write is off.
     fn lapses(k: &mut K, sh: &Shared, f: SensorFrame) {
         k.on_scan(f, sh);
-        assert_eq!(k.faults.mask(), faults::BIT_DEADMAN);
+        assert_eq!(k.faults.mask(), FaultFlags::DEADMAN);
         assert!(matches!(k.io.motor.last, Some(MotorCmd::Drive { .. })));
         k.on_scan(f, sh);
         assert!(lapsed(k));
@@ -566,11 +571,11 @@ mod deadman {
         lapses(&mut k, &sh, f);
         run_to(&mut k, &sh, f, phase::SPARE_A);
         sh.table.with_table(|t| {
-            assert_eq!(t.telemetry.state.fault_code, faults::CODE_DEADMAN);
-            assert_eq!(t.telemetry.common.fault_flags, faults::BIT_DEADMAN);
+            assert_eq!(t.telemetry.state.fault_code, FaultCode::Deadman);
+            assert_eq!(t.telemetry.common.fault_flags, FaultFlags::DEADMAN);
         });
-        assert_eq!(faults::CODE_DEADMAN, 9);
-        assert_eq!(faults::BIT_DEADMAN, 1 << 7);
+        assert_eq!(FaultCode::Deadman as u8, 9);
+        assert_eq!(FaultFlags::DEADMAN.bits(), 1 << 7);
         for _ in 0..1000 {
             k.on_scan(f, &sh);
             assert!(lapsed(&k), "the lapse holds under torque");
@@ -585,7 +590,7 @@ mod deadman {
         sh.table
             .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         run_to(&mut k, &sh, f, phase::CONTROL);
-        assert_eq!(k.faults.mask(), faults::BIT_DEADMAN);
+        assert_eq!(k.faults.mask(), FaultFlags::DEADMAN);
         scan(&mut k, &sh, f, 400);
         assert!(drives(&k), "the ack clears the fault");
         lapses(&mut k, &sh, f);
@@ -757,7 +762,7 @@ mod deadman {
             let mut k = inject_rig(&sh, |_| {});
             write_permit(&sh);
             period(&mut k, &sh, frame(2000, BIAS));
-            assert_eq!(limit_flags(&sh), limits::flag::PERMIT);
+            assert_eq!(limit_flags(&sh), LimitFlags::PERMIT);
             assert_ne!(injected::<{ 2 * CYCLE }>(&mut k, &sh), none);
 
             // Position mode never injects: the reference is the position loop's
@@ -914,13 +919,13 @@ fn the_injection_fields_are_ignored_without_the_feature() {
     assert_eq!(k.medium.omega_ref_q16, 1000 << 16);
 }
 
-fn limit_flags(sh: &Shared) -> u8 {
+fn limit_flags(sh: &Shared) -> LimitFlags {
     sh.table.with_table(|t| t.telemetry.state.limit_flags)
 }
 
 #[test]
 fn limit_flags_name_the_governor() {
-    use limits::flag;
+    use limits::LimitFlags;
 
     // ceiling: OpenLoop over the limit at the window floor (R unset keeps
     // the base there, so every window reads the overage)
@@ -939,7 +944,7 @@ fn limit_flags_name_the_governor() {
     }
     for _ in 0..4 {
         run_to(&mut k, &sh, frame(2000, BIAS + 290), phase::PUBLISH + 1);
-        assert_eq!(limit_flags(&sh), flag::CEILING);
+        assert_eq!(limit_flags(&sh), LimitFlags::CEILING);
         k.on_scan(frame(2000, BIAS + 290), &sh);
     }
     assert!(k.fast.duty_q15 < 8000, "governed");
@@ -967,14 +972,14 @@ fn limit_flags_name_the_governor() {
     for _ in 0..8_000 {
         k.on_scan(frame(2000, BIAS + 400), &sh);
     }
-    assert_eq!(limit_flags(&sh), flag::CEILING | flag::YIELD);
+    assert_eq!(limit_flags(&sh), LimitFlags::CEILING | LimitFlags::YIELD);
     sh.table
         .with_table_mut(|t| t.control.lifecycle.goal_current = 100);
     for _ in 0..2 * DECIM_MED {
         k.on_scan(frame(2000, BIAS + 400), &sh);
     }
-    assert_eq!(limit_flags(&sh), flag::YIELD);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(limit_flags(&sh), LimitFlags::YIELD);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 
     // the terms: the goal caps a Velocity drive and not an OpenLoop one,
     // a long hold over yield_current folds nothing (bit 4 is retired), the rail a
@@ -992,7 +997,7 @@ fn limit_flags_name_the_governor() {
     for _ in 0..2 * DECIM_MED {
         k.on_scan(frame(2000, BIAS), &sh);
     }
-    assert_eq!(limit_flags(&sh) & !flag::CEILING, flag::GOAL);
+    assert_eq!(limit_flags(&sh) - LimitFlags::CEILING, LimitFlags::GOAL);
     assert_eq!(
         sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
         400
@@ -1007,7 +1012,7 @@ fn limit_flags_name_the_governor() {
     }
     assert_eq!(
         limit_flags(&sh),
-        0,
+        LimitFlags::empty(),
         "a left-behind goal caps no OpenLoop drive"
     );
     assert_eq!(
@@ -1019,7 +1024,7 @@ fn limit_flags_name_the_governor() {
     for _ in 0..DECIM_MED as u32 * DECIM_SLOW as u32 * 156 {
         k.on_scan(frame(2000, BIAS + 400), &sh);
     }
-    assert_eq!(limit_flags(&sh), 0);
+    assert_eq!(limit_flags(&sh), LimitFlags::empty());
     assert_eq!(
         sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
         1200
@@ -1030,7 +1035,7 @@ fn limit_flags_name_the_governor() {
     for _ in 0..200 * DECIM_MED as u32 {
         k.on_scan(sag, &sh);
     }
-    assert_eq!(limit_flags(&sh), flag::RAIL);
+    assert_eq!(limit_flags(&sh), LimitFlags::RAIL);
     let (sagged, vbus) = sh.table.with_table(|t| {
         let e = &t.telemetry.estimates;
         (e.i_lim_counts as i32, e.vbus_counts as i32)
@@ -1045,20 +1050,24 @@ fn limit_flags_name_the_governor() {
     // endstop: at rest past the top soft wall
     let sh = Shared::new();
     let mut k = permit_rig(&sh);
-    assert_eq!(limit_flags(&sh), flag::ENDSTOP);
+    assert_eq!(limit_flags(&sh), LimitFlags::ENDSTOP);
 
     // permit: the lease drops the endstop, so it stands alone
     write_permit(&sh);
     for _ in 0..DECIM_MED {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
     }
-    assert_eq!(limit_flags(&sh), flag::PERMIT);
+    assert_eq!(limit_flags(&sh), LimitFlags::PERMIT);
     sh.table
         .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..DECIM_MED {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
     }
-    assert_eq!(limit_flags(&sh), flag::ENDSTOP, "torque off ends the lease");
+    assert_eq!(
+        limit_flags(&sh),
+        LimitFlags::ENDSTOP,
+        "torque off ends the lease"
+    );
 }
 
 /// A rail under the floor, where an undervolt fault once latched, faults
@@ -1067,7 +1076,7 @@ fn limit_flags_name_the_governor() {
 /// over the band.
 #[test]
 fn a_rail_under_the_floor_folds_and_never_faults() {
-    use limits::flag;
+    use limits::LimitFlags;
 
     let sh = Shared::new();
     seed(&sh);
@@ -1084,10 +1093,14 @@ fn a_rail_under_the_floor_folds_and_never_faults() {
     for _ in 0..400 * DECIM_MED as u32 {
         k.on_scan(sagged, &sh);
     }
-    assert_eq!(k.faults.mask(), 0, "a sag under the floor faults nothing");
-    assert_eq!(k.faults.code(), faults::CODE_NONE);
+    assert_eq!(
+        k.faults.mask(),
+        FaultFlags::empty(),
+        "a sag under the floor faults nothing"
+    );
+    assert_eq!(k.faults.code(), FaultCode::None);
     assert!(!matches!(last_cmd(&k), MotorCmd::Disabled));
-    assert_eq!((limit_flags(&sh), i_lim(&sh)), (flag::RAIL, 0));
+    assert_eq!((limit_flags(&sh), i_lim(&sh)), (LimitFlags::RAIL, 0));
     // the rail halfway into the band: the fold eases to 6 counts per vcount
     let mut band = frame(2000, BIAS);
     band.vbus_raw = vbus_raw(RAIL_FLOOR + 100);
@@ -1096,7 +1109,7 @@ fn a_rail_under_the_floor_folds_and_never_faults() {
     }
     let v = sh.table.with_table(|t| t.telemetry.estimates.vbus_counts) as i32;
     let want = (v - RAIL_FLOOR as i32) * 6;
-    assert_eq!(limit_flags(&sh), flag::RAIL);
+    assert_eq!(limit_flags(&sh), LimitFlags::RAIL);
     assert!(
         (want - 1..=want).contains(&(i_lim(&sh) as i32)),
         "i_lim={} vbus={v}",
@@ -1106,8 +1119,8 @@ fn a_rail_under_the_floor_folds_and_never_faults() {
     for _ in 0..400 * DECIM_MED as u32 {
         k.on_scan(frame(2000, BIAS), &sh);
     }
-    assert_eq!(k.faults.mask(), 0);
-    assert_eq!((limit_flags(&sh), i_lim(&sh)), (0, 1200));
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
+    assert_eq!((limit_flags(&sh), i_lim(&sh)), (LimitFlags::empty(), 1200));
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     // EWMA truncation tail: settles within 1 count of the rail
     let v = sh.table.with_table(|t| t.telemetry.estimates.vbus_counts) as i32;
@@ -1147,7 +1160,7 @@ fn the_rail_fold_floor_is_the_boards() {
             let e = &t.telemetry.estimates;
             (e.i_lim_counts as i32, e.vbus_counts as i32)
         });
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
         (i_lim, (v - floor as i32) * 6)
     };
     let (rig, rig_want) = i_lim_over(RAIL_FLOOR);
@@ -1180,10 +1193,10 @@ fn oc_latch_forces_disabled_despite_torque_enable() {
     // 4 consecutive valid over-trip samples latch on the 4th
     for _ in 0..3 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
     }
     k.on_scan(frame(2000, BIAS + 3000), &sh);
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_CURRENT);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     // torque_enable still set: stays disabled, publish lands at medium
     for _ in 0..10 {
@@ -1191,8 +1204,8 @@ fn oc_latch_forces_disabled_despite_torque_enable() {
         assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     }
     sh.table.with_table(|t| {
-        assert_eq!(t.telemetry.common.fault_flags, faults::BIT_OVER_CURRENT);
-        assert_eq!(t.telemetry.state.fault_code, faults::CODE_OVER_CURRENT);
+        assert_eq!(t.telemetry.common.fault_flags, FaultFlags::OVER_CURRENT);
+        assert_eq!(t.telemetry.state.fault_code, FaultCode::OverCurrent);
         assert_eq!(t.telemetry.state.mode_active, Mode::OpenLoop as u8);
     });
 }
@@ -1213,7 +1226,7 @@ fn ack_clears_then_relatches_while_condition_persists() {
     for _ in 0..8 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
     }
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_CURRENT);
     // ack: drop then raise torque_enable, each seen at a CONTROL phase; the
     // ack lands at the CONTROL phase after the raise, not before
     sh.table
@@ -1225,10 +1238,10 @@ fn ack_clears_then_relatches_while_condition_persists() {
         .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     while k.phase != 0 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
-        assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+        assert_eq!(k.faults.mask(), FaultFlags::OVER_CURRENT);
     }
     k.on_scan(frame(2000, BIAS + 3000), &sh);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     // the ack lands after that tick's write; the next one drives
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     k.on_scan(frame(2000, BIAS + 3000), &sh);
@@ -1237,7 +1250,7 @@ fn ack_clears_then_relatches_while_condition_persists() {
     for _ in 0..5 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
     }
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_CURRENT);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
 }
 
@@ -1255,7 +1268,7 @@ fn oc_gap_rearms_the_window() {
     let mut k = kernel();
     // up to the first drive: no window read yet
     to_first_command(&mut k, &sh, frame(2000, BIAS + 3000));
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     for _ in 0..3 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
     }
@@ -1264,10 +1277,10 @@ fn oc_gap_rearms_the_window() {
     for _ in 0..3 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     // the 4th consecutive does
     k.on_scan(frame(2000, BIAS + 3000), &sh);
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_CURRENT);
 }
 
 #[test]
@@ -1520,7 +1533,7 @@ fn reversed_polarity_endstop_stays_positional() {
     }
     assert_eq!(k.fast.duty_q15, -8000);
     assert_eq!(written_duty(&k), 8000);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 #[test]
@@ -1631,7 +1644,7 @@ fn current_mode_with_no_speed_gain_delivers_nothing() {
         k.on_scan(frame(2000, BIAS), &sh);
         assert_eq!(k.medium.i_ref_cc, 0);
     }
-    assert_eq!(limit_flags(&sh), limits::flag::SPEED);
+    assert_eq!(limit_flags(&sh), LimitFlags::SPEED);
     assert_eq!(
         sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
         1200,
@@ -1652,7 +1665,7 @@ struct Lift {
     /// first read window.
     i_tick_counts: i16,
     i_valid: bool,
-    faults: u8,
+    faults: FaultFlags,
 }
 
 /// The reference steps to 120 counts, whose volts clear the floor, from
@@ -1695,7 +1708,7 @@ fn lift(dropped: bool, first: u16, second: u16, oc_trip_counts: u16) -> Lift {
         before,
         duty: [d0, d1, k.fast.duty_q15],
         i_tick_counts: t.i_tick_counts,
-        i_valid: t.tick_flags & tick_flag::I_VALID != 0,
+        i_valid: t.tick_flags.intersects(TickFlags::I_VALID),
         faults,
     }
 }
@@ -1725,9 +1738,9 @@ fn the_first_reading_after_a_dropped_pulse_never_reaches_the_current_loop() {
     // the strict view of the same window
     assert_eq!(over.i_tick_counts, HIGH as i16);
     assert!(over.i_valid);
-    assert_eq!(over.faults, 0);
+    assert_eq!(over.faults, FaultFlags::empty());
     let trip = lift(true, HIGH, 100, HIGH - 1);
-    assert_eq!(trip.faults, faults::BIT_OVER_CURRENT);
+    assert_eq!(trip.faults, FaultFlags::OVER_CURRENT);
     // one reading, not the visit: the next window moves the loop
     let next = lift(true, HIGH, 0, NO_TRIP);
     assert_eq!(next.duty[1], over.duty[1]);
@@ -1762,8 +1775,8 @@ struct Reversal {
     i_ref: i32,
     held: i16,
     /// The tick flags on that tick, and the fault mask after the last.
-    flags: u16,
-    faults: u8,
+    flags: TickFlags,
+    faults: FaultFlags,
 }
 
 /// Current mode on a still shaft at a reference of 120 counts, read as 120,
@@ -1842,9 +1855,10 @@ fn the_first_window_after_a_drive_reversal_is_no_reading() {
     );
     assert_eq!(near_zero.duty[1], near_zero.blind);
     assert_eq!(near_zero.held as i32, near_zero.i_ref);
-    assert_eq!(
-        near_zero.flags & (tick_flag::I_VALID | tick_flag::V_VALID),
-        0
+    assert!(
+        !near_zero
+            .flags
+            .intersects(TickFlags::I_VALID | TickFlags::V_VALID)
     );
     assert!(near_zero.duty[1] > 0 && window::drive_ticks(near_zero.duty[1], ARR) >= 64);
     assert_eq!(near_zero.duty[2], reversal(1, 300, 60, NO_TRIP).duty[2]);
@@ -1857,7 +1871,7 @@ fn the_first_window_after_a_drive_reversal_is_no_reading() {
 
     // an overcurrent read on both sides of the reversal trips across it
     let trip = reversal(1, 1, 300, 250);
-    assert_eq!(trip.faults, faults::BIT_OVER_CURRENT);
+    assert_eq!(trip.faults, FaultFlags::OVER_CURRENT);
 }
 
 /// What the bridge does between two opposite drives.
@@ -1901,7 +1915,7 @@ fn reversal_across(stop: Stop, held: u32) -> (u32, [bool; 2]) {
     assert!(k.fast.ticks >= 100, "the reversal landed under the floor");
     let read = core::array::from_fn(|_| {
         k.on_scan(f, &sh);
-        tick_block(&sh).tick_flags & tick_flag::I_VALID != 0
+        tick_block(&sh).tick_flags.intersects(TickFlags::I_VALID)
     });
     (stopped, read)
 }
@@ -1935,9 +1949,8 @@ fn a_reversal_across_a_stop_is_no_reading_until_the_winding_settles() {
             k.on_scan(f, &sh);
         }
         k.on_scan(f, &sh);
-        assert_ne!(
-            tick_block(&sh).tick_flags & tick_flag::I_VALID,
-            0,
+        assert!(
+            tick_block(&sh).tick_flags.intersects(TickFlags::I_VALID),
             "the first drive from boot at {goal}"
         );
     }
@@ -2079,7 +2092,7 @@ fn under_the_floor_the_command_is_the_reference_through_the_winding() {
         lo = lo.min(k.cmd.i_ref_cc);
         hi = hi.max(k.cmd.i_ref_cc);
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(hi - lo >= 20, "the reference stood still: {lo}..{hi}");
     assert!(matches!(k.cmd.drive, fast::Drive::Closed { u_ff_vc: 10 }));
     let held = k.fast.i_meas_last;
@@ -2087,7 +2100,7 @@ fn under_the_floor_the_command_is_the_reference_through_the_winding() {
     k.on_scan(rest, &sh);
     let t = tick_block(&sh);
     assert_eq!(t.i_tick_counts, held);
-    assert_eq!(t.tick_flags & tick_flag::I_VALID, 0);
+    assert!(!t.tick_flags.intersects(TickFlags::I_VALID));
 }
 
 /// Under the floor the command's stall current is the reference, so the
@@ -2164,10 +2177,10 @@ fn the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum() {
     let t = tick_block(&sh);
     assert_eq!(t.i_tick_counts, 40);
     assert_eq!(
-        t.tick_flags & (tick_flag::I_VALID | tick_flag::V_VALID),
-        tick_flag::V_VALID
+        t.tick_flags & (TickFlags::I_VALID | TickFlags::V_VALID),
+        TickFlags::V_VALID
     );
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     // a closed half would read (32 x 2960 / 1200 - 2.0 x 35) x 16 c/s
     let published = sh.table.with_table(|t| {
         (
@@ -2178,7 +2191,7 @@ fn the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum() {
     assert_eq!(published, (0, 0));
 
     let (k, _) = rig(20);
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_CURRENT);
 }
 
 /// The held current is an i16: a reference past it, which only a current
@@ -2341,7 +2354,7 @@ fn the_reading_takes_the_term_off_along_the_drive() {
                 "{g} at {goal}: {} counts over the term",
                 (taken - n * term as i64) as f64 / 65536.0
             );
-            assert_eq!(k.faults.mask(), 0);
+            assert_eq!(k.faults.mask(), FaultFlags::empty());
         }
     }
 }
@@ -2358,12 +2371,12 @@ fn the_overcurrent_trip_reads_the_uncorrected_current() {
     to_first_command(&mut k, &sh, f);
     for _ in 0..3 {
         k.on_scan(f, &sh);
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
         let i = sh.table.with_table(|t| t.telemetry.tick.i_tick_counts);
         assert!(i > 0 && (i as u16) < trip, "reads {i} under a {trip} trip");
     }
     k.on_scan(f, &sh);
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_CURRENT);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
 }
 
@@ -2444,7 +2457,7 @@ fn seed_estimate(sh: &Shared) {
     });
 }
 
-fn therm(sh: &Shared) -> (i16, u8, u16, i16) {
+fn therm(sh: &Shared) -> (i16, ThermFlags, u16, i16) {
     sh.table.with_table(|t| {
         (
             t.telemetry.estimates.t_winding_cc,
@@ -2467,7 +2480,7 @@ const HEAT_SETTLE: u32 = 2600 * SLOW;
 /// hold; with a curve and no gain it is the NTC alone.
 #[test]
 fn the_estimate_without_a_curve_reads_the_sentinel_and_without_a_gain_the_ntc() {
-    use crate::estimator::thermal::flag;
+    use crate::estimator::thermal::ThermFlags;
     let sh = Shared::new();
     seed(&sh);
     seed_estimate(&sh);
@@ -2480,8 +2493,8 @@ fn the_estimate_without_a_curve_reads_the_sentinel_and_without_a_gain_the_ntc() 
     settle(&mut k, &sh, hot);
     ticks(&mut k, &sh, hot, BASE_FAST_TICKS);
     let (t, flags, i_lim, _) = therm(&sh);
-    assert_eq!((t, flags, i_lim), (i16::MIN, flag::UNSET, 1200));
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!((t, flags, i_lim), (i16::MIN, ThermFlags::UNSET, 1200));
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert_eq!(k.fast.duty_q15, 8000, "the hold drives");
     write_config(&sh, |t| {
         t.calib.thermal.ntc_k1_q88 = 563;
@@ -2490,8 +2503,11 @@ fn the_estimate_without_a_curve_reads_the_sentinel_and_without_a_gain_the_ntc() 
     });
     ticks(&mut k, &sh, hot, BASE_FAST_TICKS);
     let (t, flags, i_lim, t_ntc) = therm(&sh);
-    assert_eq!((t, flags, i_lim, t_ntc), (2500, 0, 1200, 2500));
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(
+        (t, flags, i_lim, t_ntc),
+        (2500, ThermFlags::empty(), 1200, 2500)
+    );
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// `n` ticks of `f`, the bridge off on every one.
@@ -2513,7 +2529,7 @@ fn never_drives(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame, n: u32) {
 /// drives.
 #[test]
 fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
-    use crate::estimator::thermal::flag;
+    use crate::estimator::thermal::ThermFlags;
     for (ntc_raw, k1_q88) in [(6, 563), (4090, 563), (1000, 563 * 8)] {
         let sh = Shared::new();
         seed(&sh);
@@ -2528,11 +2544,11 @@ fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
             ..frame(2000, BIAS)
         };
         never_drives(&mut k, &sh, dead, 1);
-        assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "{ntc_raw}");
-        assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+        assert_eq!(k.faults.mask(), FaultFlags::OVER_TEMP, "{ntc_raw}");
+        assert_eq!(k.faults.code(), FaultCode::OverTemp);
         never_drives(&mut k, &sh, dead, 2 * SLOW);
         let (t, flags, i_lim, _) = therm(&sh);
-        assert_eq!((t, flags, i_lim), (i16::MAX, flag::NTC_FAULT, 1200));
+        assert_eq!((t, flags, i_lim), (i16::MAX, ThermFlags::NTC_FAULT, 1200));
         // the enable, taken at every phase of the SLOW block in turn
         for offset in [0, 1, SLOW / 2, SLOW - 1] {
             sh.table
@@ -2541,8 +2557,8 @@ fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
             sh.table
                 .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
             never_drives(&mut k, &sh, dead, 3 * SLOW);
-            assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "{ntc_raw}");
-            assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+            assert_eq!(k.faults.mask(), FaultFlags::OVER_TEMP, "{ntc_raw}");
+            assert_eq!(k.faults.code(), FaultCode::OverTemp);
         }
         // the NTC back at 25.00 C on the right curve
         write_config(&sh, |t| {
@@ -2554,13 +2570,13 @@ fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
         assert_eq!(therm(&sh).0, 2500);
         assert_eq!(
             k.faults.mask(),
-            faults::BIT_OVER_TEMP,
+            FaultFlags::OVER_TEMP,
             "latched until an ack"
         );
         sh.table
             .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         settle(&mut k, &sh, good);
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
         assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     }
 }
@@ -2569,7 +2585,7 @@ fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
 /// fault latches, the bridge off with it.
 #[test]
 fn a_rail_mid_hold_latches_on_the_next_finish() {
-    use crate::estimator::thermal::flag;
+    use crate::estimator::thermal::ThermFlags;
     let sh = Shared::new();
     seed(&sh);
     seed_estimate(&sh);
@@ -2578,7 +2594,7 @@ fn a_rail_mid_hold_latches_on_the_next_finish() {
     settle(&mut k, &sh, hot);
     ticks(&mut k, &sh, hot, HEAT_SETTLE);
     assert_eq!(therm(&sh).0, 5331);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     let dead = SensorFrame {
         ntc_raw: 4090,
         ..hot
@@ -2587,9 +2603,9 @@ fn a_rail_mid_hold_latches_on_the_next_finish() {
     let (t, flags, i_lim, t_ntc) = therm(&sh);
     assert_eq!(
         (t, flags, i_lim, t_ntc),
-        (i16::MAX, flag::NTC_FAULT, 1200, 2500)
+        (i16::MAX, ThermFlags::NTC_FAULT, 1200, 2500)
     );
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_TEMP);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
 }
 
@@ -2611,10 +2627,10 @@ fn the_estimate_reads_the_ntc_plus_the_rise_on_the_heat() {
     ticks(&mut k, &sh, hot, HEAT_SETTLE);
     assert_eq!(k.fast.i_meas_last(), 400);
     let (t, flags, i_lim, t_ntc) = therm(&sh);
-    assert_eq!((t, flags, t_ntc), (5331, 0, 2500));
+    assert_eq!((t, flags, t_ntc), (5331, ThermFlags::empty(), 2500));
     assert_eq!(i_lim, 1200, "under the cutoff");
-    assert_eq!(limit_flags(&sh), 0);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(limit_flags(&sh), LimitFlags::empty());
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// The body node adds its gain on its own leak: with the step-down's
@@ -2640,11 +2656,11 @@ fn the_body_node_adds_its_gain_on_its_own_leak_and_a_zero_tau_turns_it_off() {
     let (t_mid, flags, _, _) = therm(&sh);
     ticks(&mut k, &sh, hot, 5 * HEAT_SETTLE);
     let (t_end, _, _, _) = therm(&sh);
-    assert_eq!((t_mid, t_end, flags), (7767, 8056, 0));
+    assert_eq!((t_mid, t_end, flags), (7767, 8056, ThermFlags::empty()));
     write_config(&sh, |t| t.config.thermal.thermal_tau2_s = 0);
     ticks(&mut k, &sh, hot, HEAT_SETTLE);
     let (t, flags, _, _) = therm(&sh);
-    assert_eq!((t, flags), (5331, 0));
+    assert_eq!((t, flags), (5331, ThermFlags::empty()));
 }
 
 /// Torque off: the held current drops to zero and the heat leaks on tau.
@@ -2664,9 +2680,9 @@ fn torque_off_lets_the_heat_leak() {
         .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     ticks(&mut k, &sh, frame(2000, BIAS), 1280 * SLOW);
     let (t, flags, i_lim, t_ntc) = therm(&sh);
-    assert_eq!((t, flags, t_ntc), (2518, 0, 2500));
+    assert_eq!((t, flags, t_ntc), (2518, ThermFlags::empty(), 2500));
     assert_eq!(i_lim, 1200);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// The OpenLoop hold with no rise (`th_rise_q016` 0, so the warm factor is
@@ -2775,23 +2791,23 @@ fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
     let hold = frame(2000, BIAS + 1200);
     let mut finishes = 0u32;
     let mut last_under = 0;
-    while k.faults.mask() == 0 {
+    while k.faults.mask().is_empty() {
         ticks(&mut k, &sh, hold, SLOW);
         finishes += 1;
         assert!(finishes < 10_000, "never latched");
         let (t, flags, i_lim, _) = therm(&sh);
-        if k.faults.mask() == 0 {
+        if k.faults.mask().is_empty() {
             assert!(t < 9000 && t >= last_under, "{t}");
             last_under = t;
-            assert_eq!((flags, i_lim), (0, 1200));
-            assert_eq!(limit_flags(&sh) & !limits::flag::CEILING, 0);
+            assert_eq!((flags, i_lim), (ThermFlags::empty(), 1200));
+            assert!((limit_flags(&sh) - LimitFlags::CEILING).is_empty());
             assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
         }
     }
     let t_latch = therm(&sh).0;
     assert_eq!((finishes, last_under, t_latch), (75, 8951, 9038));
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP);
-    assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_TEMP);
+    assert_eq!(k.faults.code(), FaultCode::OverTemp);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
 
     // the bridge is off: the winding carries nothing and cools. An ack
@@ -2804,15 +2820,15 @@ fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
     sh.table
         .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     never_drives(&mut k, &sh, rest, DECIM_MED as u32);
-    assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "the ack relatches");
-    assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
+    assert_eq!(k.faults.mask(), FaultFlags::OVER_TEMP, "the ack relatches");
+    assert_eq!(k.faults.code(), FaultCode::OverTemp);
     for _ in 0..4 {
         never_drives(&mut k, &sh, rest, SLOW);
     }
     assert!(therm(&sh).0 < 9000);
     assert_eq!(
         k.faults.mask(),
-        faults::BIT_OVER_TEMP,
+        FaultFlags::OVER_TEMP,
         "latched until an ack"
     );
     sh.table
@@ -2821,7 +2837,7 @@ fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
     sh.table
         .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     settle(&mut k, &sh, rest);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
 }
 
@@ -2844,7 +2860,7 @@ fn to_finish(k: &mut Kernel<FakeIo>, sh: &Shared, f: SensorFrame) {
 /// it at 2.222 vcounts per count.
 #[test]
 fn r_hat_is_the_stored_resistance_with_no_heat_unset_or_on_a_failed_ntc() {
-    use crate::estimator::thermal::flag;
+    use crate::estimator::thermal::ThermFlags;
     let hot = frame(2000, BIAS + 400);
     let sh = Shared::new();
     seed(&sh);
@@ -2856,7 +2872,7 @@ fn r_hat_is_the_stored_resistance_with_no_heat_unset_or_on_a_failed_ntc() {
     settle(&mut k, &sh, hot);
     ticks(&mut k, &sh, hot, HEAT_SETTLE);
     assert_eq!(k.fast.i_meas_last(), 400);
-    assert_eq!((therm(&sh).1, r_hat(&sh)), (flag::UNSET, 8192));
+    assert_eq!((therm(&sh).1, r_hat(&sh)), (ThermFlags::UNSET, 8192));
 
     let sh = Shared::new();
     seed(&sh);
@@ -2877,7 +2893,7 @@ fn r_hat_is_the_stored_resistance_with_no_heat_unset_or_on_a_failed_ntc() {
         ..hot
     };
     to_finish(&mut k, &sh, dead);
-    assert_eq!((therm(&sh).1, r_hat(&sh)), (flag::NTC_FAULT, 8192));
+    assert_eq!((therm(&sh).1, r_hat(&sh)), (ThermFlags::NTC_FAULT, 8192));
 }
 
 /// A held current raises the resistance with the estimate, finish by
@@ -3054,11 +3070,11 @@ fn position_error_latches_after_persistence() {
     // pot frozen at 500 while the profile marches away
     for _ in 0..4000 {
         k.on_scan(frame(500, BIAS), &sh);
-        if k.faults.mask() != 0 {
+        if !k.faults.mask().is_empty() {
             break;
         }
     }
-    assert_eq!(k.faults.mask(), faults::BIT_POSITION_ERROR);
+    assert_eq!(k.faults.mask(), FaultFlags::POSITION_ERROR);
     // raised in the medium step, after this tick's write: the next is off
     k.on_scan(frame(500, BIAS), &sh);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
@@ -3088,8 +3104,8 @@ fn publishes_land_in_the_table() {
         assert_eq!(t.telemetry.estimates.i_lim_counts, 1200);
         assert_eq!(t.telemetry.estimates.vbus_counts, 3000);
         assert_eq!(t.telemetry.state.mode_active, Mode::Position as u8);
-        assert_eq!(t.telemetry.state.fault_code, faults::CODE_NONE);
-        assert_eq!(t.telemetry.common.fault_flags, 0);
+        assert_eq!(t.telemetry.state.fault_code, FaultCode::None);
+        assert_eq!(t.telemetry.common.fault_flags, FaultFlags::empty());
     });
 }
 
@@ -3479,7 +3495,7 @@ fn settle_gain_lifts_a_short_window_and_leaves_the_raw_sample() {
     settle(&mut k, &sh, f);
     k.on_scan(f, &sh);
     let t = tick_block(&sh);
-    assert_ne!(t.tick_flags & tick_flag::I_VALID, 0);
+    assert!(t.tick_flags.intersects(TickFlags::I_VALID));
     // the 96..103 band: 300 x 33259 / 32768 = 304.49
     assert_eq!(t.i_tick_counts, 304);
     assert_eq!(t.current_raw, BIAS + 300);
@@ -3554,7 +3570,7 @@ fn stream_rows_hold_the_last_valid_window_while_the_drive_pushes() {
     assert!(
         k.tel.rows[2..]
             .iter()
-            .all(|t| t.tick_flags & tick_flag::I_VALID == 0)
+            .all(|t| !t.tick_flags.intersects(TickFlags::I_VALID))
     );
 }
 
@@ -3775,9 +3791,9 @@ fn the_observer_reads_the_boxcar_speed_closed_two_ticks_ahead() {
         let width = t.duty_ticks.unsigned_abs() as u32;
         let row: BemfRow = (
             width,
-            (t.tick_flags & tick_flag::V_VALID != 0 && width >= BEMF_FLOOR as u32)
+            (t.tick_flags.intersects(TickFlags::V_VALID) && width >= BEMF_FLOOR as u32)
                 .then_some(t.vdiff_counts as i32),
-            (t.tick_flags & tick_flag::I_VALID != 0).then_some(t.i_tick_counts as i32),
+            (t.tick_flags.intersects(TickFlags::I_VALID)).then_some(t.i_tick_counts as i32),
         );
         void_at[next as usize] |= width != 0 && (row.1.is_none() || row.2.is_none());
         late.sample(held[0].0, held[0].1);
@@ -3803,7 +3819,7 @@ fn the_observer_reads_the_boxcar_speed_closed_two_ticks_ahead() {
             assert_eq!(src, late.boxcar.is_some() as u8, "tick {tick}");
         }
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert_eq!(k.cfg.motor.r_q12, 7000, "the write was taken");
     assert!(
         boxcars > 300 && voids > 300,
@@ -3824,9 +3840,9 @@ fn bemf_row(sh: &Shared, floor: u16) -> BemfRow {
     let width = t.duty_ticks.unsigned_abs() as u32;
     (
         width,
-        (t.tick_flags & tick_flag::V_VALID != 0 && width >= floor as u32)
+        (t.tick_flags.intersects(TickFlags::V_VALID) && width >= floor as u32)
             .then_some(t.vdiff_counts as i32),
-        (t.tick_flags & tick_flag::I_VALID != 0).then_some(t.i_tick_counts as i32),
+        (t.tick_flags.intersects(TickFlags::I_VALID)).then_some(t.i_tick_counts as i32),
     )
 }
 
@@ -4237,7 +4253,7 @@ fn a_park_keeps_the_standing_part_and_empties_the_lead() {
         assert_eq!(k.medium.vel.integ_ccq16(), 0, "tick {tick}");
         parked += 1;
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(parked > 1000, "{parked} parked periods");
 }
 
@@ -4559,7 +4575,7 @@ fn position_step_settles_without_limit_cycle() {
     let mut k = kernel();
     let mut plant = Plant::new(1000);
     run_plant(&mut k, &sh, &mut plant, 40_000); // 2 s
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(
         (plant.pos() - 3000).abs() <= 16,
         "settled at {}",
@@ -4662,7 +4678,7 @@ fn a_loaded_hold_keeps_its_current_inside_the_band() {
             k.medium.fusion.tau_d_counts()
         );
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// A still shaft under a load, at a steady error inside the band, keeps the
@@ -4704,7 +4720,7 @@ fn a_stuck_loaded_hold_does_not_wind_its_current_up() {
             goal - pos
         );
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// A held shaft pushed past the band stays held inside the zone; pushed out
@@ -4755,7 +4771,7 @@ fn a_held_shaft_out_of_the_zone_integrates_again() {
         "integrated {first} to {}",
         k.medium.vel.integ_ccq16()
     );
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// A held shaft past the band, settled inside the zone, whose load falls
@@ -4789,7 +4805,7 @@ fn a_held_shaft_that_loses_its_load_inside_the_zone_parks_there() {
         );
         assert_eq!(plant.pos(), pos, "moved at tick {n}");
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// A held shaft inside the band whose load falls inside the friction level
@@ -4834,7 +4850,7 @@ fn a_held_shaft_that_loses_its_load_inside_the_band_parks_at_once() {
         assert!(k.medium.life == phases::Life::Parked, "woke at tick {n}");
         assert_eq!(plant.pos(), pos, "moved at tick {n}");
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// A load inside the friction level is a free shaft's: torque on at rest
@@ -4850,7 +4866,7 @@ fn a_load_inside_the_friction_level_parks() {
         assert!(k.medium.life == phases::Life::Parked, "woke at tick {n}");
     }
     assert_eq!(plant.pos(), 2000);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 #[test]
@@ -4870,7 +4886,7 @@ fn velocity_mode_tracks_a_ramp() {
             .with_table_mut(|t| t.control.lifecycle.goal_velocity = 500 * seg);
         run_plant(&mut k, &sh, &mut plant, 4000); // 200 ms per segment
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     let omega_hat = k.medium.fusion.omega_q16() >> 16;
     assert!((omega_hat - 2000).abs() <= 300, "omega_hat={omega_hat}");
     assert!(
@@ -4913,7 +4929,7 @@ fn hard_wall_stall_yields() {
     }
     assert!(saw_full, "wind-up reached i_lim");
     assert!(saw_fold, "stall verdict folded to yield");
-    assert_eq!(k.faults.mask(), 0, "Yield never latches");
+    assert_eq!(k.faults.mask(), FaultFlags::empty(), "Yield never latches");
 }
 
 /// The same wall with the position error check live: the profile's lead
@@ -4935,7 +4951,7 @@ fn a_wall_held_under_yield_never_latches_position_error() {
     for n in 0..24_000 {
         run_plant(&mut k, &sh, &mut plant, 1);
         folded |= k.medium.limits.stalled();
-        assert_eq!(k.faults.mask(), 0, "tick {n}");
+        assert_eq!(k.faults.mask(), FaultFlags::empty(), "tick {n}");
     }
     assert!(folded, "the press never folded");
 }
@@ -4954,10 +4970,10 @@ fn hard_wall_stall_faults() {
     let mut plant = Plant::new(500);
     plant.frozen = true;
     run_plant(&mut k, &sh, &mut plant, 20_000);
-    assert_eq!(k.faults.mask(), faults::BIT_STALL);
+    assert_eq!(k.faults.mask(), FaultFlags::STALL);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     sh.table
-        .with_table(|t| assert_eq!(t.telemetry.state.fault_code, faults::CODE_STALL));
+        .with_table(|t| assert_eq!(t.telemetry.state.fault_code, FaultCode::Stall));
 }
 
 #[test]
@@ -4975,7 +4991,7 @@ fn hold_parks_releases_and_reparks() {
     let mut plant = Plant::new(1990);
     run_plant(&mut k, &sh, &mut plant, 20_000);
     assert!(matches!(last_cmd(&k), MotorCmd::Brake), "never parked");
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     // a goal write releases the park (omega_star != 0 drops hold); the whole
     // commanded move must run without a single park, then it re-parks once
     // the profile lands inside the deadband
@@ -4999,7 +5015,7 @@ fn hold_parks_releases_and_reparks() {
     }
     assert!(saw_move, "goal write never started the profile");
     assert!(reparked, "never re-parked after the move");
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     // an external push out of the deadband wakes the park, then it re-parks
     plant.theta_q16 -= 60i64 << 16;
     let mut woke = false;
@@ -5019,7 +5035,7 @@ fn hold_parks_releases_and_reparks() {
         parked > 15_000,
         "never re-parked after the push: parked {parked}"
     );
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!((plant.pos() - 2100).abs() <= 16, "rest {}", plant.pos());
 }
 
@@ -5055,7 +5071,7 @@ fn hold_stays_parked_under_pot_noise() {
         lo = lo.min(plant.pos());
         hi = hi.max(plant.pos());
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(hi - lo <= 4, "hold limit cycle: spread {}", hi - lo);
     assert!(parked >= 36_000, "parked ticks {parked} of 40000");
 }
@@ -5079,7 +5095,7 @@ fn parks(sh: &Shared, raw: u16, goal: i32) -> bool {
     for _ in 0..SETTLE_SCANS - SETTLE_SLACK {
         k.on_scan(frame(raw, BIAS), sh);
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     k.medium.life == phases::Life::Parked
 }
 
@@ -5540,7 +5556,7 @@ fn the_observer_takes_the_term_the_last_velocity_built() {
             }
         }
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(moved > 300, "the reference moved {moved} times");
     assert_ne!(model.term_q4(), 0);
 }
@@ -5587,9 +5603,9 @@ fn wide_drive_reads(map: [u8; adc::ADC_WIDE_SLOTS], f: SensorFrame) -> (i16, i16
     let mut k = kernel();
     settle(&mut k, &sh, f);
     ticks(&mut k, &sh, f, BASE_FAST_TICKS);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     let t = tick_block(&sh);
-    let both = tick_flag::I_VALID | tick_flag::V_VALID;
+    let both = TickFlags::I_VALID | TickFlags::V_VALID;
     assert_eq!(t.tick_flags & both, both);
     assert_eq!(
         (t.current_raw, t.vmotor_a, t.vmotor_b, t.vbus_raw, t.ntc_raw),
@@ -5798,7 +5814,7 @@ fn a_written_map_leaves_every_raw_field_alone() {
             assert_eq!(raw_fields(&k.tel.rows[0]), codes, "row, tick {tick}");
             assert_eq!(raw_fields(&tick_block(&sh)), codes, "block, tick {tick}");
         }
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
         let t = tick_block(&sh);
         (
             t.i_tick_counts,
@@ -5839,7 +5855,7 @@ fn the_trip_compares_the_corrected_current() {
         f.current_trough = zero;
         settle(&mut k, &sh, f);
         periods(&mut k, &sh, f, BIAS_SETTLE_PERIODS);
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
         f.current = hot;
         ticks(&mut k, &sh, f, 50);
         (k.faults.mask(), tick_block(&sh).i_tick_counts)
@@ -5852,16 +5868,22 @@ fn the_trip_compares_the_corrected_current() {
     };
     // the crest on 0xbff over a zero of 2048: 1023 counts, 1033 with the
     // slot
-    assert_eq!(run(none, BIAS, 0xbff), (0, TRIP as i16 - 7));
+    assert_eq!(
+        run(none, BIAS, 0xbff),
+        (FaultFlags::empty(), TRIP as i16 - 7)
+    );
     let (mask, _) = run(slot_at(0xbff), BIAS, 0xbff);
-    assert_eq!(mask, faults::BIT_OVER_CURRENT);
+    assert_eq!(mask, FaultFlags::OVER_CURRENT);
     // the zero on 0x7ff, the crest 1033 counts over it: 1023 with the
     // zero's slot
     let hot = 0x7ff + TRIP + 3;
     assert!(hot & adc::ADC_WIDE_MASK != adc::ADC_WIDE_MASK);
     let (mask, _) = run(none, 0x7ff, hot);
-    assert_eq!(mask, faults::BIT_OVER_CURRENT);
-    assert_eq!(run(slot_at(0x7ff), 0x7ff, hot), (0, TRIP as i16 - 7));
+    assert_eq!(mask, FaultFlags::OVER_CURRENT);
+    assert_eq!(
+        run(slot_at(0x7ff), 0x7ff, hot),
+        (FaultFlags::empty(), TRIP as i16 - 7)
+    );
 }
 
 /// The settle dwell in fast ticks.
@@ -5916,7 +5938,7 @@ fn a_settled_hold_stays_parked_under_noise_past_the_band() {
             "woke at tick {n}, pot {raw}"
         );
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// Torque on under a goal of 1924 and a 12-count band, the pot read by
@@ -5964,7 +5986,7 @@ fn a_still_pot_past_the_band_parks_once_the_dwell_has_passed() {
             "woke after the dwell, tick {n}"
         );
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 #[test]
@@ -5989,7 +6011,7 @@ fn a_hold_on_the_band_edge_settles_through_its_wakes() {
             "woke after the dwell, tick {n}, pot {raw}"
         );
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 #[test]
@@ -5998,7 +6020,7 @@ fn a_settled_hold_wakes_past_two_bands() {
     seed(&sh);
     let mut k = parked_for(&sh, 2 * SETTLE_SCANS);
     assert!(wakes(&mut k, &sh, 1954), "parked at 2.5x the band");
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 #[test]
@@ -6017,7 +6039,7 @@ fn a_goal_write_unsettles_the_hold() {
     }
     // right after the landing, 1.5x the band off the new goal
     assert!(wakes(&mut k, &sh, 1912), "the new park started settled");
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// A servo at rest moves only when asked: torque on with the goal on the
@@ -6070,7 +6092,7 @@ fn torque_on_at_rest_on_the_goal_drives_nothing() {
                 );
             }
         }
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
     }
 }
 
@@ -6127,7 +6149,7 @@ fn torque_on_at_rest_ignores_a_stray_edge_sample() {
                 );
             }
         }
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
     }
 }
 
@@ -6180,7 +6202,7 @@ fn torque_on_after_a_hand_move_seeds_at_the_sample() {
     assert_eq!(k.medium.traj.theta_star_q16(), 1000 << 16);
     for _ in 0..4000 {
         k.on_scan(frame(1000, BIAS), &sh);
-        assert_eq!(k.faults.mask(), 0);
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
     }
 }
 
@@ -6287,7 +6309,7 @@ fn current_mode_endstop_unwinds_duty_to_zero() {
     let mut plant = Plant::new(1000);
     // free flight into the soft wall with a wound-up loop
     run_plant(&mut k, &sh, &mut plant, 20_000);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(
         plant.pos() >= 3000,
         "never reached the wall: {}",
@@ -6322,7 +6344,7 @@ fn velocity_mode_brakes_at_the_soft_wall() {
     let mut k = kernel();
     let mut plant = Plant::new(1000);
     run_plant(&mut k, &sh, &mut plant, 30_000);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     // the wall ramp shrinks the inward goal with distance: the profile
     // decelerates INTO the wall instead of leaving momentum to coast on an
     // open-loop current cut, and parks without a flip-flop limit cycle
@@ -6372,7 +6394,7 @@ fn openloop_endstop_zeroes_outbound_duty() {
     // free flight into the top soft wall: the cut leaves only coast
     // momentum past it (the open-loop sweep that crashed the horn)
     run_plant(&mut k, &sh, &mut plant, 20_000);
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(
         plant.pos() >= 3000 && plant.pos() <= 3050,
         "wall not respected: {}",
@@ -6401,7 +6423,7 @@ fn openloop_endstop_zeroes_outbound_duty() {
     run_plant(&mut k, &sh, &mut plant, 5_000);
     assert_eq!(k.fast.duty_q15, 8000, "retreat from the min wall blocked");
     assert!(plant.pos() > 600, "never drove off the min wall");
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 /// An open-loop push held at the soft wall is not a stall: the endstop
@@ -6429,7 +6451,11 @@ fn openloop_held_at_the_soft_wall_never_stalls() {
         plant.pos()
     );
     run_plant(&mut k, &sh, &mut plant, 10 * ms_ticks(50));
-    assert_eq!(k.faults.mask(), 0, "the wall tripped the stall timer");
+    assert_eq!(
+        k.faults.mask(),
+        FaultFlags::empty(),
+        "the wall tripped the stall timer"
+    );
     assert_eq!(k.fast.duty_q15, 0);
 }
 
@@ -6488,7 +6514,7 @@ fn off_soft_limits_wall_at_the_physical_stops() {
         "the table keeps the host's 0 / 0"
     );
     assert!(k.medium.i_band.lo < 0 && k.medium.i_band.hi > 0);
-    assert_eq!(limit_flags(&sh), 0);
+    assert_eq!(limit_flags(&sh), LimitFlags::empty());
 
     for (pos, top) in [
         (STOP_HI as u16, true),
@@ -6502,7 +6528,7 @@ fn off_soft_limits_wall_at_the_physical_stops() {
         let (toward, away) = if top { (b.hi, -b.lo) } else { (-b.lo, b.hi) };
         assert_eq!(toward, 0, "at {pos}: current toward the stop");
         assert!(away > 0, "at {pos}: the way back stays open");
-        assert_eq!(limit_flags(&sh), limits::flag::ENDSTOP, "at {pos}");
+        assert_eq!(limit_flags(&sh), LimitFlags::ENDSTOP, "at {pos}");
         write_permit(&sh);
         for _ in 0..DECIM_MED {
             k.on_scan(frame(pos, BIAS), &sh);
@@ -6513,7 +6539,7 @@ fn off_soft_limits_wall_at_the_physical_stops() {
             (-away, away),
             "at {pos}: the permit lifts the wall"
         );
-        assert_eq!(limit_flags(&sh), limits::flag::PERMIT, "at {pos}");
+        assert_eq!(limit_flags(&sh), LimitFlags::PERMIT, "at {pos}");
     }
 }
 
@@ -6530,7 +6556,7 @@ fn off_soft_limits_follow_a_stop_write() {
     }
     assert_eq!(k.cfg.pos_soft.pos_max_soft_counts, 3600);
     assert!(k.medium.i_band.hi > 0, "the wall moved out to the new stop");
-    assert_eq!(limit_flags(&sh), 0);
+    assert_eq!(limit_flags(&sh), LimitFlags::empty());
 }
 
 /// With the soft limits off a Position goal past a physical stop lands at
@@ -6549,7 +6575,7 @@ fn off_soft_limits_clamp_goals_to_the_physical_stops() {
         let mut k = kernel();
         let mut plant = Plant::new(2000);
         run_plant(&mut k, &sh, &mut plant, 40_000);
-        assert_eq!(k.faults.mask(), 0, "goal {goal}");
+        assert_eq!(k.faults.mask(), FaultFlags::empty(), "goal {goal}");
         assert_eq!(
             k.medium.traj.theta_star_q16(),
             stop << 16,
@@ -6578,9 +6604,9 @@ fn openloop_pinned_mid_travel_still_stalls() {
     let mut plant = Plant::new(2000);
     plant.frozen = true;
     run_plant(&mut k, &sh, &mut plant, 20_000);
-    assert_eq!(k.faults.mask(), faults::BIT_STALL);
+    assert_eq!(k.faults.mask(), FaultFlags::STALL);
     sh.table
-        .with_table(|t| assert_eq!(t.telemetry.state.fault_code, faults::CODE_STALL));
+        .with_table(|t| assert_eq!(t.telemetry.state.fault_code, FaultCode::Stall));
 }
 
 #[test]
@@ -6606,7 +6632,7 @@ fn position_step_survives_tick_deletion() {
             k.on_scan(f, &sh);
         }
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(
         (plant.pos() - 3000).abs() <= 24,
         "settled at {}",
@@ -6890,7 +6916,7 @@ fn tick_block_is_whole_when_the_row_is_taken() {
         assert_eq!(row.i_tick_counts, 40);
         assert_eq!(
             row.tick_flags,
-            tick_flag::I_VALID | tick_flag::V_VALID,
+            TickFlags::I_VALID | TickFlags::V_VALID,
             "duty 8000 is far above the 100-tick window floors"
         );
     }
@@ -6906,7 +6932,10 @@ fn tick_block_carries_the_measured_window() {
     let mut k = kernel();
     k.on_scan(frame(2000, BIAS), &sh);
     let t = tick_block(&sh);
-    assert_eq!((t.duty_ticks, t.i_tick_counts, t.tick_flags), (0, 0, 0));
+    assert_eq!(
+        (t.duty_ticks, t.i_tick_counts, t.tick_flags),
+        (0, 0, TickFlags::empty())
+    );
     sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
@@ -6958,15 +6987,13 @@ fn first_tick_takes_the_configuration_without_a_write() {
 
 #[test]
 fn floor_inputs_are_read_only() {
-    use crate::regions::calib::CalibRegs;
     use crate::regions::calib::addr::timing::{I_WINDOW_MIN_TICKS, V_WINDOW_MIN_TICKS};
     for input in [I_WINDOW_MIN_TICKS, V_WINDOW_MIN_TICKS] {
-        assert!(
-            CalibRegs::CT_WRITABLE_ABS
-                .iter()
-                .all(|&(a, n)| input + 2 <= a || a + n <= input),
-            "{input:#x} is writable"
-        );
+        let field = ControlTable::FIELDS
+            .iter()
+            .find(|d| d.addr == input)
+            .unwrap();
+        assert!(!field.writable, "{input:#x} is writable");
     }
 }
 
@@ -7027,7 +7054,7 @@ fn unset_rating_and_goal_follow_a_committed_cap_change() {
             sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
             cap
         );
-        assert_eq!(limit_flags(&sh), 0);
+        assert_eq!(limit_flags(&sh), LimitFlags::empty());
     }
 }
 
@@ -7113,7 +7140,11 @@ fn unset_limits_never_reach_a_closed_tick() {
                 matches!(k.cmd.drive, fast::Drive::Closed { .. }),
                 "{case:?}"
             );
-            assert_eq!((k.cfg.belt, k.cfg.unset_flag), (0, 0), "{case:?}");
+            assert_eq!(
+                (k.cfg.belt.is_empty(), k.cfg.unset_flag.is_empty()),
+                (true, true),
+                "{case:?}"
+            );
             write_config(&sh, |t| {
                 if cap {
                     t.config.limits.current_limit_counts = 0;
@@ -7139,7 +7170,7 @@ fn unset_limits_never_reach_a_closed_tick() {
                 "{case:?}: the copy"
             );
             assert_eq!(k.cfg.belt, config::belt::LIMITS_UNSET, "{case:?}");
-            assert_eq!(k.cfg.unset_flag, limits::flag::UNSET, "{case:?}");
+            assert_eq!(k.cfg.unset_flag, LimitFlags::UNSET, "{case:?}");
             assert!(
                 !config::belt::refuses(k.cfg.belt, Mode::OpenLoop),
                 "{case:?}"
@@ -7162,9 +7193,9 @@ fn unset_limits_never_reach_a_closed_tick() {
                     "{case:?} tick {n}"
                 );
             }
-            assert_eq!(k.faults.code(), faults::CODE_CONFIG, "{case:?}");
+            assert_eq!(k.faults.code(), FaultCode::Config, "{case:?}");
             let flags = sh.table.with_table(|t| t.telemetry.state.limit_flags);
-            assert_ne!(flags & limits::flag::UNSET, 0, "{case:?}");
+            assert!(flags.intersects(LimitFlags::UNSET), "{case:?}");
         }
     }
 }
@@ -7604,7 +7635,7 @@ fn a_switch_between_velocity_and_position_keeps_the_profiles_speed() {
             "leg {leg}: the switch slowed the shaft from {cruise} to {low}"
         );
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
 }
 
 // --- Host writes land at the CONTROL phase ---------------------------------
@@ -7910,7 +7941,7 @@ fn a_held_shaft_is_asked_over_the_move_speed_up_to_the_ceiling() {
         run_plant(&mut k, &sh, &mut plant, 1);
         asked = asked.max(k.medium.omega_ref_q16);
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     assert!(
         asked > (MOVE_CPS + 5) << 16,
         "the loop asks at most {:.1} c/s of a held shaft, the move speed {MOVE_CPS}",
@@ -7978,7 +8009,7 @@ mod streaming {
         for _ in 0..200 {
             k.on_scan(frame(2000, BIAS + 200), sh);
         }
-        assert_ne!(tick_block(sh).tick_flags & tick_flag::I_VALID, 0);
+        assert!(tick_block(sh).tick_flags.intersects(TickFlags::I_VALID));
         k
     }
 
@@ -7987,10 +8018,10 @@ mod streaming {
             k.on_scan(frame(2000, BIAS + 200), sh);
             assert!(matches!(k.io.motor.last, Some(MotorCmd::Disabled)));
         }
-        assert_eq!(k.faults.mask(), faults::BIT_SENSOR);
+        assert_eq!(k.faults.mask(), FaultFlags::SENSOR);
         sh.table.with_table(|t| {
-            assert_eq!(t.telemetry.state.fault_code, faults::CODE_SENSOR);
-            assert_eq!(t.telemetry.common.fault_flags, faults::BIT_SENSOR);
+            assert_eq!(t.telemetry.state.fault_code, FaultCode::Sensor);
+            assert_eq!(t.telemetry.common.fault_flags, FaultFlags::SENSOR);
         });
     }
 
@@ -8004,22 +8035,21 @@ mod streaming {
         k.io.motor.late = true;
         k.on_scan(frame(2000, BIAS + 200), &sh);
         assert!(k.write_late());
-        assert_ne!(
-            tick_block(&sh).tick_flags & tick_flag::I_VALID,
-            0,
+        assert!(
+            tick_block(&sh).tick_flags.intersects(TickFlags::I_VALID),
             "the late write's own tick measured an earlier window"
         );
         for _ in 0..3 {
             k.on_scan(frame(2000, BIAS + 200), &sh);
-            assert_eq!(tick_block(&sh).tick_flags & tick_flag::I_VALID, 0);
+            assert!(!tick_block(&sh).tick_flags.intersects(TickFlags::I_VALID));
         }
         k.io.motor.late = false;
         k.on_scan(frame(2000, BIAS + 200), &sh);
         assert!(!k.write_late());
-        assert_eq!(tick_block(&sh).tick_flags & tick_flag::I_VALID, 0);
+        assert!(!tick_block(&sh).tick_flags.intersects(TickFlags::I_VALID));
         k.on_scan(frame(2000, BIAS + 200), &sh);
-        assert_ne!(tick_block(&sh).tick_flags & tick_flag::I_VALID, 0);
-        assert_eq!(k.faults.mask(), 0);
+        assert!(tick_block(&sh).tick_flags.intersects(TickFlags::I_VALID));
+        assert_eq!(k.faults.mask(), FaultFlags::empty());
     }
 
     /// A scan that never lands may be a converter that never ticks the
@@ -8035,7 +8065,7 @@ mod streaming {
         k.on_scan(frame(2000, BIAS + 200), &sh);
         assert_eq!(k.io.motor.writes, before + 2);
         assert!(matches!(k.io.motor.last, Some(MotorCmd::Disabled)));
-        assert_eq!(k.faults.mask(), faults::BIT_SENSOR);
+        assert_eq!(k.faults.mask(), FaultFlags::SENSOR);
         k.io.sensors.lost = false;
         stays_off(&mut k, &sh);
     }
@@ -8177,7 +8207,7 @@ fn thrown_hold(mut plant: ThrownShaft) -> ThrownHold {
             out.tail = (out.tail.0.min(at), out.tail.1.max(at));
         }
     }
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     out.throws = plant.throws;
     out
 }
@@ -8319,7 +8349,7 @@ fn loaded_thrown_hold(thrown: phases::loops::position::Thrown) -> phases::loops:
         held.signum(),
         "the held current"
     );
-    assert_eq!(k.faults.mask(), 0);
+    assert_eq!(k.faults.mask(), FaultFlags::empty());
     k.medium.thrown
 }
 

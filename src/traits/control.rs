@@ -34,10 +34,6 @@ pub trait ControlIo {
     type Sensors: Sensors;
     type Motor: Motor;
 
-    /// Servo-wide capability flags (e.g., HAS_MOTOR_ENCODER).
-    fn caps(&self) -> Capabilities {
-        Capabilities::default()
-    }
     fn parts(&mut self) -> (&mut Self::Sensors, &mut Self::Motor);
 }
 
@@ -81,14 +77,6 @@ pub enum MotorCmd {
     Drive { ticks: u16, reverse: bool },
 }
 
-bitflags::bitflags! {
-    /// Mirrors `capability_flags` in `ConfigCommon`. Protocol-relevant only.
-    #[derive(Copy, Clone, Debug, Default)]
-    pub struct Capabilities: u32 {
-        const HAS_MOTOR_ENCODER = 1 << 0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,14 +85,5 @@ mod tests {
     #[test]
     fn motor_cmd_fits_one_register() {
         assert_eq!(size_of::<MotorCmd>(), size_of::<u32>());
-    }
-
-    #[test]
-    fn capabilities_compose() {
-        let none = Capabilities::default();
-        assert!(none.is_empty());
-        let with_enc = Capabilities::HAS_MOTOR_ENCODER;
-        assert!(with_enc.contains(Capabilities::HAS_MOTOR_ENCODER));
-        assert_eq!(with_enc.bits(), 1);
     }
 }

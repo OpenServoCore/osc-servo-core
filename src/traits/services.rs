@@ -5,7 +5,7 @@ use crate::BaudRate;
 use crate::tel::Chunks;
 
 /// MGMT REBOOT args at this servo's rates.
-pub type Reboot = osc_protocol::frame::Reboot<BaudRate>;
+pub type Reboot = osc_protocol::frame::RebootReq<BaudRate>;
 
 /// Reply-side runtime failure. Overflow is a sizing bug (reply exceeds the
 /// bus's staging buffer); Busy means a previous reply is still draining.
@@ -18,7 +18,7 @@ pub enum SendError {
 /// One encoded status reply, data-centric per driver-pattern sec 7.4: the bus
 /// derives all wire placement (frame layout, chain slot timing, PAD) from
 /// its cached request state; core hands only result + payload.
-/// `alert` mirrors the device-level alarm state (osc-native sec 5.3 layer 3).
+/// `alert` mirrors the device-level alarm state (protocol sec 4.3 layer 3).
 pub struct Status {
     pub result: ResultCode,
     pub alert: bool,
@@ -64,7 +64,7 @@ pub enum Request<'a> {
         count: u16,
     },
     /// READ/GREAD with the PROFILE flag: reply with the named slot's spans
-    /// concatenated (sec 5.2).
+    /// concatenated (protocol sec 4.2).
     ReadProfile {
         slot: u8,
     },
@@ -74,19 +74,19 @@ pub enum Request<'a> {
         hold: bool,
     },
     Commit,
-    /// MGMT ENUM (sec 9.2): reply with the full UID iff ours begins with the
+    /// MGMT ENUM (protocol sec 8.2): reply with the full UID iff ours begins with the
     /// prefix; silent otherwise.
     Enumerate {
         prefix_len: u8,
         prefix: FrameBytes<'a>,
     },
-    /// MGMT ASSIGN (sec 9.2): the servo whose UID matches takes `new_id`
+    /// MGMT ASSIGN (protocol sec 8.2): the servo whose UID matches takes `new_id`
     /// immediately and acks from it.
     Assign {
         uid: FrameBytes<'a>,
         new_id: u8,
     },
-    /// MGMT CAL (sec 9.3, broadcast-only): `gaps + 1` bare breaks spaced
+    /// MGMT CAL (protocol sec 8.3, broadcast-only): `gaps + 1` bare breaks spaced
     /// `gap_us` apart follow this frame -- the host-crystal ruler the bus
     /// measures its clock against.
     Calibrate {
@@ -98,7 +98,7 @@ pub enum Request<'a> {
         args: FrameBytes<'a>,
     },
     /// Valid frame the bus cannot resolve (unknown opcode/flag combination).
-    /// Dispatch answers `ResultCode::Instruction` (sec 5.3 layer 2).
+    /// Dispatch answers `ResultCode::Instruction` (protocol sec 4.3 layer 2).
     Unsupported,
 }
 
@@ -117,7 +117,7 @@ pub const GATHER_MAX: usize = 8;
 /// Dispatcher-facing reply surface.
 pub trait Reply {
     fn send_status(&mut self, status: Status) -> Result<(), SendError>;
-    /// Scattered status (sec 5.2): the payload is `spans` concatenated in order --
+    /// Scattered status (protocol sec 4.2): the payload is `spans` concatenated in order --
     /// the bus copies them once into its snapshot and streams one frame.
     /// `spans` holds at most [`GATHER_MAX`] entries.
     fn send_status_gather(
@@ -129,22 +129,22 @@ pub trait Reply {
     /// Deferred ID change -- applies after the in-flight TX completes.
     fn stage_id(&mut self, id: u8);
     /// Immediate ID change -- a status staged after this call already carries
-    /// the new id (the ASSIGN ack leaves from it, sec 9.2).
+    /// the new id (the ASSIGN ack leaves from it, protocol sec 8.2).
     fn set_id(&mut self, id: u8);
     /// Deferred baud change -- applied at TX complete so the ack leaves at the old rate.
     fn stage_baud(&mut self, baud: BaudRate);
-    /// Immediate: the bus caches this for chain-reclaim timing (sec 6).
+    /// Immediate: the bus caches this for chain-reclaim timing (protocol sec 5).
     fn set_response_deadline(&mut self, us: u16);
     /// TEL burst arm, fired once per commit that wrote `tel_count`: stream
     /// `count` rows of `chunks` as `Stream` status frames once the line is
     /// host-silent. `count` 0 disarms (the dispatcher passes 0 for chunks
     /// that are no row, `RowCheck::valid`), and so does a line not at
     /// `tel::BAUD`. The bus zeroes `tel_count` once the arm ends: refused,
-    /// its lend dropped, or its LAST frame out (protocol sec 5.6).
+    /// its lend dropped, or its LAST frame out (protocol sec 4.4).
     fn tel_arm(&mut self, chunks: Chunks, count: u16);
     /// Deferred reboot, honored after any in-flight TX drains.
     fn stage_reboot(&mut self, reboot: Reboot);
-    /// MGMT CAL accepted (sec 9.3): the bus measures the announced break train
+    /// MGMT CAL accepted (protocol sec 8.3): the bus measures the announced break train
     /// against its own clock and trims the oscillator from it.
     fn begin_clock_cal(&mut self, gap_us: u16, gaps: u8);
 }
@@ -185,7 +185,7 @@ pub trait Dispatch {
     /// The bytes of the request whose `dispatch` returned
     /// [`Dispatched::Pending`] must still be readable and unchanged: a plain
     /// write stores straight from them. A frame's bytes stay in the RX ring
-    /// until the host sends about another 254 bytes (protocol sec 4.1).
+    /// until the host sends about another 254 bytes.
     unsafe fn commit<R: Reply>(&mut self, reply: &mut R);
 
     /// Verdict fail (or frame died): discard the staged table effect.

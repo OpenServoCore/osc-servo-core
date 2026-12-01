@@ -7,6 +7,7 @@
 use crate::estimator::bemf::RECIP_ARR_SHIFT;
 use crate::math::{q_mul, q_mul_u};
 use crate::{Frame, Shared};
+use osc_servo_abi::table::calib::SETTLE_BAND_TICKS;
 
 /// Whether the drive window is wide enough for each sense path to have
 /// settled.
@@ -27,7 +28,40 @@ pub fn select(drive_ticks: u32, i_floor: u16, v_floor: u16) -> WindowSel {
     }
 }
 
-pub use osc_servo_abi::table::calib::SettleGain;
+/// Band width of `SettleGain` as a shift: the CALIB settle table's band.
+const SETTLE_BAND_SHIFT: u32 = SETTLE_BAND_TICKS.trailing_zeros();
+
+const _: () = assert!(SETTLE_BAND_TICKS.is_power_of_two());
+
+/// The inverse of the shunt amplifier's step response at the sample
+/// instant, by drive width. A drive window shorter than the amplifier's
+/// settling time samples the shunt short of its plateau, by a fraction
+/// that depends on the width alone. The gain restores it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SettleGain {
+    /// The drive width, in PWM timer ticks, that the first band starts at.
+    /// A narrower window takes the first band.
+    pub start_ticks: u16,
+    /// The gain of each 8-tick band from `start_ticks`, Q15. A window past
+    /// the last band reads at 1.0.
+    pub q15: &'static [u16],
+}
+
+impl SettleGain {
+    /// A gain of 1.0 at every width.
+    pub const UNITY: Self = Self {
+        start_ticks: 0,
+        q15: &[],
+    };
+
+    /// Returns the gain for a drive width of `drive_ticks`, Q15. It reads
+    /// as `settle_q15_at` reads the CALIB words `board::calib_board` makes
+    /// of this table (`the_kernels_settle_gain_is_the_one_its_calib_words_read`).
+    pub fn q15_at(&self, drive_ticks: u32) -> u32 {
+        let band = drive_ticks.saturating_sub(self.start_ticks as u32) >> SETTLE_BAND_SHIFT;
+        self.q15.get(band as usize).map_or(1 << 15, |&g| g as u32)
+    }
+}
 
 /// Bias-subtracted shunt current from the drive-window scan along the
 /// drive, scaled by the window's settle gain (`SettleGain::q15_at`), or
@@ -204,7 +238,7 @@ mod tests {
     use super::*;
     use crate::SensorFrame;
     use crate::adc::{ADC_WIDE_SLOTS, wide_q4};
-    use crate::regions::TelemetryTick;
+    use crate::regions::telemetry::TelemetryTick;
     use crate::test_support::WholeTable;
 
     /// `f` landed in a tick block of its own.
@@ -297,6 +331,27 @@ mod tests {
         for t in [0, 1, 40, 1200, u32::MAX] {
             assert_eq!(SettleGain::UNITY.q15_at(t), UNITY);
         }
+    }
+
+    #[test]
+    fn the_settle_gain_reads_by_8_tick_bands_and_at_unity_past_the_table() {
+        const SETTLE: SettleGain = SettleGain {
+            start_ticks: 40,
+            q15: &[
+                37138, 35303, 34342, 33918, 33643, 33470, 33374, 33259, 33213, 33156, 33103, 33052,
+                33020, 32982, 32938, 32900, 32868, 32841, 32824, 32806, 32785,
+            ],
+        };
+        assert_eq!(SETTLE.q15_at(0), 37138, "under the start: the first band");
+        assert_eq!(SETTLE.q15_at(40), 37138);
+        assert_eq!(SETTLE.q15_at(47), 37138);
+        assert_eq!(SETTLE.q15_at(48), 35303);
+        assert_eq!(SETTLE.q15_at(40 + 8 * 20), 32785, "the last band");
+        assert_eq!(SETTLE.q15_at(40 + 8 * 21 - 1), 32785);
+        assert_eq!(SETTLE.q15_at(40 + 8 * 21), UNITY, "past the table");
+        assert_eq!(SETTLE.q15_at(u32::MAX), UNITY);
+        assert_eq!(SettleGain::UNITY.q15_at(0), UNITY);
+        assert_eq!(SettleGain::UNITY.q15_at(1000), UNITY);
     }
 
     #[test]

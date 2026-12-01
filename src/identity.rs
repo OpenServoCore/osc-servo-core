@@ -1,7 +1,7 @@
 use crate::regions::{ControlTableCell, field};
-use osc_servo_abi::table;
+use osc_servo_abi::table::identity::CapabilityFlags;
 
-/// Stamp the RO identity block (protocol sec 5.4). `firmware_version` and
+/// Stamp the RO identity block. `firmware_version` and
 /// the TEL row facts are not caller arguments: they are compiled-in facts
 /// of this build, so a board cannot claim what it is not running.
 pub trait SeedIdentity {
@@ -15,9 +15,9 @@ impl SeedIdentity for ControlTableCell {
         self.set(f::MODEL_NUMBER, model);
         self.set(f::HARDWARE_REVISION, hw_rev);
         self.set(f::FIRMWARE_VERSION, crate::FIRMWARE_VERSION);
-        let caps = table::identity::CAP_TEL_ROWS;
+        let caps = CapabilityFlags::TEL_ROWS;
         #[cfg(feature = "experiment")]
-        let caps = caps | table::identity::CAP_EXPERIMENT;
+        let caps = caps | CapabilityFlags::EXPERIMENT;
         self.set(f::CAPABILITY_FLAGS, caps);
         self.set(f::TEL_ROW_BYTES_MAX, crate::tel::ROW_BYTES_MAX as u8);
         self.set(f::TEL_CHUNKS_MAX, crate::tel::CHUNKS_MAX as u8);
@@ -28,7 +28,7 @@ impl SeedIdentity for ControlTableCell {
 mod tests {
     use super::SeedIdentity;
     use crate::test_support::WholeTable;
-    use osc_servo_abi::table;
+    use osc_servo_abi::table::identity::CapabilityFlags;
 
     #[test]
     fn seed_identity_stamps_the_block() {
@@ -38,12 +38,10 @@ mod tests {
             assert_eq!(t.identity.common.model_number, 0x0101);
             assert_eq!(t.identity.common.hardware_revision, 3);
             assert_eq!(t.identity.common.firmware_version, crate::FIRMWARE_VERSION);
-            assert_ne!(
-                t.identity.common.capability_flags & table::identity::CAP_TEL_ROWS,
-                0
-            );
+            let caps = t.identity.common.capability_flags;
+            assert!(caps.contains(CapabilityFlags::TEL_ROWS));
             assert_eq!(
-                t.identity.common.capability_flags & table::identity::CAP_EXPERIMENT != 0,
+                caps.contains(CapabilityFlags::EXPERIMENT),
                 cfg!(feature = "experiment")
             );
             assert_eq!(t.identity.common.tel_row_bytes_max, 12);

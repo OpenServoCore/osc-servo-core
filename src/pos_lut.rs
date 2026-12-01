@@ -16,20 +16,19 @@
 //! applies a table the kernel did not.
 
 use crate::adc::ADC_MASK;
-use osc_servo_abi::table::telemetry::STATUS_FLAG_UNSAVED;
+use osc_servo_abi::table::telemetry::StatusFlags;
 
 use crate::Shared;
 use crate::data_state::job;
 use crate::regions::control::addr::pos_lut::POS_LUT_CMD;
 
 pub use osc_servo_abi::pos_lut::{
-    GRID, GRID_SHIFT, INTERVALS, PAGE_POINTS, PAGES, POINTS, cmd, state,
+    GAIN_Q4_MAX, GRID, GRID_SHIFT, INTERVALS, PAGE_POINTS, PAGES, POINTS, cmd, state,
 };
 const FRAC_MASK: u16 = GRID as u16 - 1;
 /// A Q4 raw count's interval and its place inside it.
 const AT_SHIFT: u32 = 2 * GRID_SHIFT;
 const AT_FRAC_MASK: u32 = (1 << AT_SHIFT) - 1;
-const GAIN_MAX: i32 = 16;
 /// Clamp on the local gain the hold band scales by, Q4: 1/2 to 4. Pots
 /// measure 0.5 to 2.06 and scale in full; past the clamp the interval is a
 /// defect or a track jump. The floor keeps the band at least half the
@@ -37,16 +36,6 @@ const GAIN_MAX: i32 = 16;
 /// park's position slack at four deadbands.
 pub const BAND_GAIN_MIN_Q4: u16 = GRID as u16 / 2;
 pub const BAND_GAIN_MAX_Q4: u16 = 4 * GRID as u16;
-
-/// Store `src` into `dst` point by point, as far as the shorter runs.
-/// Volatile keeps it a loop: a plain copy or fill loop compiles to a
-/// `memcpy` or `memset` call.
-pub(crate) fn store_points(dst: &mut [i16], src: impl IntoIterator<Item = i16>) {
-    for (d, s) in dst.iter_mut().zip(src) {
-        // SAFETY: `d` is a live, aligned, exclusive `i16`.
-        unsafe { core::ptr::from_mut(d).write_volatile(s) };
-    }
-}
 
 /// Why a table cannot be applied.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -137,7 +126,7 @@ pub fn validate(points: &[i16; POINTS], raw_min: u16, raw_max: u16) -> Result<()
     }
     let shape = points.iter().zip(&points[1..]).all(|(&c0, &c1)| {
         let d = GRID as i32 + c1 as i32 - c0 as i32;
-        (1..GAIN_MAX * GRID as i32).contains(&d)
+        (1..=GAIN_Q4_MAX as i32).contains(&d)
     });
     if shape { Ok(()) } else { Err(Reject::Shape) }
 }
@@ -158,7 +147,7 @@ impl Reject {
 #[inline(never)]
 pub fn verdict(points: &[i16; POINTS], raw_min: u16, raw_max: u16) -> u8 {
     match validate(points, raw_min, raw_max) {
-        Ok(()) if points.iter().any(|&c| c != 0) => state::LIVE,
+        Ok(()) if !tinyslice::all_eq(points, 0) => state::LIVE,
         Ok(()) => state::IDENTITY,
         Err(r) => r.state(),
     }
@@ -247,23 +236,15 @@ impl Shared {
             let ran = t.get(w::POS_LUT_CMD);
             match ran {
                 cmd::STORE if torque => t.set(w::POS_LUT_STATE, refused),
-                // black_box keeps each page copy a loop: folded, it unrolls
-                // to a load and a store per point (+0.4 KB of flash)
                 cmd::STORE => {
                     t.set(w::POS_LUT_STATE, state::LOADING);
                     if let Some(dst) = k.get_mut(at..) {
-                        let points = (0..core::hint::black_box(PAGE_POINTS))
-                            .filter_map(|i| w::POS_LUT_POINTS.at(i));
-                        store_points(dst, points.map(|p| t.get(p)));
+                        t.get_elems(w::POS_LUT_POINTS, 0, dst);
                     }
                 }
                 cmd::FETCH => {
                     if let Some(src) = k.get(at..) {
-                        let points = (0..core::hint::black_box(PAGE_POINTS))
-                            .filter_map(|i| w::POS_LUT_POINTS.at(i));
-                        for (p, &v) in points.zip(src) {
-                            t.set(p, v);
-                        }
+                        t.set_elems(w::POS_LUT_POINTS, 0, src);
                     }
                 }
                 cmd::COMMIT if torque => t.set(w::POS_LUT_STATE, refused),
@@ -280,16 +261,18 @@ impl Shared {
         };
         self.data_touch(post, cancel);
         let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
-        self.table.set(f, self.table.get(f) | STATUS_FLAG_UNSAVED);
+        self.table.set(f, self.table.get(f) | StatusFlags::UNSAVED);
     }
 
     /// Settle the array to what the kernel applies before SAVE persists
     /// it: a load in progress or a rejected array is the identity, so it
-    /// becomes one. Bus dispatch only, torque off.
+    /// becomes one. Bus dispatch only, torque off. Out of line: SAVE's
+    /// path, and its fill is a `memset` call the hot dispatch must not hold.
+    #[inline(never)]
     pub fn pos_lut_settle(&self) {
         let f = crate::regions::field::control::pos_lut::POS_LUT_STATE;
         if self.table.get(f) != state::LIVE {
-            self.with_pos_lut_mut(|k| store_points(k, core::iter::repeat(0)));
+            self.with_pos_lut_mut(|k| k.fill(0));
             self.table.set(f, state::IDENTITY);
         }
     }
@@ -299,7 +282,7 @@ impl Shared {
 mod tests {
     use super::*;
     use crate::test_support::WholeTable;
-    use osc_protocol::crc::osc_crc_continue;
+    use osc_protocol::crc::update as osc_crc_continue;
 
     const ZERO: [i16; POINTS] = [0; POINTS];
 
@@ -596,13 +579,17 @@ mod tests {
     }
 
     fn unsaved(sh: &Shared) -> bool {
-        sh.table
-            .with_table(|t| t.telemetry.common.status_flags & STATUS_FLAG_UNSAVED != 0)
+        sh.table.with_table(|t| {
+            t.telemetry
+                .common
+                .status_flags
+                .contains(StatusFlags::UNSAVED)
+        })
     }
 
     fn saved(sh: &Shared) {
         sh.table
-            .with_table_mut(|t| t.telemetry.common.status_flags &= !STATUS_FLAG_UNSAVED);
+            .with_table_mut(|t| t.telemetry.common.status_flags -= StatusFlags::UNSAVED);
     }
 
     fn pos_lut_state(sh: &Shared) -> u8 {
@@ -705,7 +692,7 @@ mod tests {
         sh.with_pos_lut(|k| booted.with_pos_lut(|b| assert_eq!(k, b)));
         assert_eq!(
             booted.table.with_table(|t| t.telemetry.common.status_flags),
-            0
+            StatusFlags::empty()
         );
     }
 
