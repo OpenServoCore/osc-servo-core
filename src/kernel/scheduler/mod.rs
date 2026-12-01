@@ -17,7 +17,7 @@ use super::phases::loops::faults::{self, FaultLatch};
 use super::phases::{self, Control};
 use crate::estimator::window;
 use crate::traits::{ControlIo, Motor, MotorCmd, Sensors, TelStream};
-use crate::{RegionStorageRaw, SensorFrame, Shared};
+use crate::{SensorFrame, Shared};
 
 /// Finished constants the chip const-evals from `MOTOR_PWM_FREQ_HZ`, the
 /// TIM1 ARR and the board's dividers, so core never divides at runtime or
@@ -74,11 +74,11 @@ pub struct KernelTiming {
 /// bus); one `on_tick` per PWM period. Single-writer contracts: the
 /// transport owns every CONTROL/CONFIG/CALIB write and the position table
 /// array, and this ISR can preempt it mid-commit, so the kernel only ever
-/// reads those - volatile via
-/// `region_ptr` (`Shared::pos_lut_q4` for the array), never forming `&T`,
-/// cross-field tearing accepted (each field is independently sane). CONTROL
-/// is read once per period; CONFIG and CALIB only into `cfg`, between
-/// commits (`Shared::config_seq`). The kernel is the sole writer of TELEMETRY
+/// reads those - one load per field (`Shared::pos_lut_q4` for the array),
+/// never forming `&T`, cross-field tearing accepted (each field is
+/// independently sane). CONTROL is read once per period; CONFIG and CALIB
+/// only into `cfg`, between commits (`Shared::config_seq`). The kernel is
+/// the sole writer of TELEMETRY
 /// tick (its frame and `sample_tick` excepted: the ADC DMA and the tick ISR
 /// land them ahead of the kernel), estimates, refs, mode and limits, and the
 /// `fault_flags` byte; TELEMETRY-EXT `health` belongs to the chip side.
@@ -147,13 +147,12 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
         );
         #[cfg(not(feature = "experiment"))]
         self.medium.r_hat(&self.cfg, shared, &mut self.cmd);
-        let p = shared.table.region_ptr();
-        // SAFETY: sole-telemetry-writer contract (type doc); volatile stores.
-        unsafe {
-            (&raw mut (*p).telemetry.refs.window_v_floor_q15).write_volatile(self.cfg.v_floor_q15);
-            #[cfg(not(feature = "experiment"))]
-            (&raw mut (*p).telemetry.state.refused_modes).write_volatile(self.cfg.belt);
-        }
+        use crate::regions::field::telemetry as f;
+        shared
+            .table
+            .set(f::refs::WINDOW_V_FLOOR_Q15, self.cfg.v_floor_q15);
+        #[cfg(not(feature = "experiment"))]
+        shared.table.set(f::state::REFUSED_MODES, self.cfg.belt);
     }
 
     /// The first tick's configuration: the window floors, the take, the
@@ -163,11 +162,10 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
     #[rustc_align(4)]
     fn configure(&mut self, shared: &Shared) {
         self.cfg.load_floors(shared, &self.timing);
-        let p = shared.table.region_ptr();
-        // SAFETY: sole-telemetry-writer contract (type doc); volatile store.
-        unsafe {
-            (&raw mut (*p).telemetry.refs.window_floor_q15).write_volatile(self.cfg.ol_floor_q15);
-        }
+        shared.table.set(
+            crate::regions::field::telemetry::refs::WINDOW_FLOOR_Q15,
+            self.cfg.ol_floor_q15,
+        );
         self.take_config(shared);
         #[cfg(not(feature = "experiment"))]
         {
@@ -199,13 +197,13 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
                 &mut self.cmd,
             );
         }
-        let p = shared.table.region_ptr();
-        // SAFETY: same volatile read contract; install stamped the boot rest
-        // measurement here before the first tick, and from here on this
-        // kernel is the field's sole writer.
-        self.fast.seed_bias(unsafe {
-            (&raw const (*p).telemetry.refs.current_bias_counts).read_volatile()
-        });
+        // Install stamped the boot rest measurement here before the first
+        // tick, and from here on this kernel is the field's sole writer.
+        self.fast.seed_bias(
+            shared
+                .table
+                .get(crate::regions::field::telemetry::refs::CURRENT_BIAS_COUNTS),
+        );
         self.booted = true;
     }
 
@@ -319,13 +317,9 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
         let (_sensors, motor) = self.io.parts();
         motor.write(MotorCmd::Disabled);
         self.fast.book_off();
-        let p = shared.table.region_ptr();
-        // SAFETY: sole-telemetry-writer contract (type doc): the tick;
-        // volatile stores.
-        unsafe {
-            (&raw mut (*p).telemetry.state.fault_code).write_volatile(self.faults.code());
-            (&raw mut (*p).telemetry.common.fault_flags).write_volatile(self.faults.mask());
-        }
+        use crate::regions::field::telemetry as f;
+        shared.table.set(f::state::FAULT_CODE, self.faults.code());
+        shared.table.set(f::common::FAULT_FLAGS, self.faults.mask());
     }
 }
 

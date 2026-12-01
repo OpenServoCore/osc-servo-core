@@ -1,24 +1,11 @@
-//! Field-write hook surface for the `ControlTable` derive.
-//!
-//! Lives inside `regions` because it's a control-table concern: the
-//! macro-generated `dispatch_events` fires methods on this trait whenever a
-//! committed write touches a tagged field. The single [`ControlTableHooks`]
-//! translator forwards each new value to the bus's [`Reply`] deferred-apply
-//! queue.
-//!
-//! Kept `pub(crate)`: chip impls only see `Reply`; the field->reply wiring
-//! stays an internal concern of the table layer.
+//! The kernel's side of the table's write hooks: [`ControlTableHooks`]
+//! forwards each hooked field's new value to the bus's [`Reply`]
+//! deferred-apply queue. Kept `pub(crate)`: chip impls only see `Reply`.
 
 use crate::regions::config::BaudRate;
-use crate::tel::Chunks;
+use crate::regions::hooks::ControlTableHookEvents;
+use crate::tel::{Chunks, RowCheck};
 use crate::traits::Reply;
-
-pub(crate) trait ControlTableHookEvents {
-    fn on_id_write(&mut self, value: u8);
-    fn on_baud_rate_idx_write(&mut self, value: u8);
-    fn on_response_deadline_us_write(&mut self, value: u16);
-    fn on_tel_count_write(&mut self, value: u16);
-}
 
 pub(crate) struct ControlTableHooks<'a, R: Reply + ?Sized> {
     reply: &'a mut R,

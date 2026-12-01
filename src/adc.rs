@@ -10,17 +10,11 @@
 //! consumer reads the sample; the raw fields it publishes stay the
 //! converter's codes.
 
-use crate::{RegionStorageRaw, Shared};
+use crate::Shared;
 
-pub const ADC_BITS: u32 = 12;
-pub const ADC_MASK: u16 = (1 << ADC_BITS) - 1;
-/// A wide code has its low `ADC_WIDE_SHIFT` bits all set; its slot is
-/// `code >> ADC_WIDE_SHIFT`.
-pub const ADC_WIDE_SHIFT: u32 = 8;
-pub const ADC_WIDE_MASK: u16 = (1 << ADC_WIDE_SHIFT) - 1;
-pub const ADC_WIDE_SLOTS: usize = 1 << (ADC_BITS - ADC_WIDE_SHIFT);
-/// Fraction bits of a slot and of a Q4 reading.
-pub const ADC_Q4_SHIFT: u32 = 4;
+pub use osc_servo_abi::adc::{
+    ADC_BITS, ADC_MASK, ADC_Q4_SHIFT, ADC_WIDE_MASK, ADC_WIDE_SHIFT, ADC_WIDE_SLOTS,
+};
 /// The most a wide code reads up in whole counts: the largest slot,
 /// rounded half up.
 pub const ADC_WIDE_MID_MAX: u32 = (u8::MAX as u32 + (1 << (ADC_Q4_SHIFT - 1))) >> ADC_Q4_SHIFT;
@@ -44,22 +38,16 @@ pub fn wide_q4(code: u16, map: &[u8; ADC_WIDE_SLOTS]) -> u16 {
 
 impl Shared {
     /// [`wide_q4`] off the CALIB map: one compare on every code, the
-    /// volatile byte load on a wide code only. A slot is one byte, so a
+    /// byte load on a wide code only. A slot is one byte, so a
     /// host write lands whole at the next sample, as a take would land it.
     #[inline(always)]
     pub fn adc_wide_q4(&self, code: u16) -> u16 {
         if code & ADC_WIDE_MASK != ADC_WIDE_MASK {
             return 0;
         }
-        let p = self.table.region_ptr();
-        // SAFETY: `wide_slot` keeps the offset inside the static map; a
-        // raw-pointer volatile byte read, no `&` across the ISR boundary.
-        unsafe {
-            (&raw const (*p).calib.adc.adc_wide_mid_q4)
-                .cast::<u8>()
-                .add(wide_slot(code))
-                .read_volatile() as u16
-        }
+        crate::regions::field::calib::adc::ADC_WIDE_MID_Q4
+            .at(wide_slot(code))
+            .map_or(0, |slot| self.table.get(slot) as u16)
     }
 
     /// `code` read as the middle of its band, whole counts, the slot
@@ -91,7 +79,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RegionStorage;
+    use crate::test_support::WholeTable;
 
     /// The kernel's volatile read of the map is the host mirror for every
     /// u16, codes past the converter's span masked into its slots.
@@ -102,7 +90,8 @@ mod tests {
         for (s, m) in map.iter_mut().enumerate() {
             *m = 255 - 3 * s as u8;
         }
-        sh.table.with_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
+        sh.table
+            .with_table_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
         for code in 0..=u16::MAX {
             assert_eq!(sh.adc_wide_q4(code), wide_q4(code, &map), "code {code}");
         }
@@ -127,7 +116,8 @@ mod tests {
     fn the_mid_readers_add_the_slot_at_its_code_alone() {
         let sh = Shared::new();
         let map = mixed_map();
-        sh.table.with_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
+        sh.table
+            .with_table_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
         for code in 0..=u16::MAX {
             let slot = wide_q4(code, &map) as u32;
             assert_eq!(sh.adc_mid(code), code as u32 + ((slot + 8) >> 4), "{code}");

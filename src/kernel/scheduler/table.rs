@@ -8,7 +8,7 @@ use crate::kernel::phases::fast::{Command, Fast};
 use crate::kernel::phases::loops::faults::FaultLatch;
 
 /// Kernel tick rate, one ADC scan per PWM period (the chip asserts it).
-pub const TICK_HZ: u32 = 20_000;
+pub use osc_servo_abi::TICK_HZ;
 
 /// FAST -> MEDIUM decimation: MED_HZ = tick_hz / DECIM_MED (2 kHz at 20 kHz).
 pub const DECIM_MED: u8 = 10;

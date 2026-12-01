@@ -1,6 +1,6 @@
 //! Data state: what boot made of the persisted images, and the main-loop
 //! job a position table COMMIT posts. `status_flags` bits 1 and 2
-//! (`osc_protocol::table::STATUS_FLAG_*_DEFAULTS`) name each image boot
+//! (`osc_servo_abi::table::telemetry::STATUS_FLAG_*_DEFAULTS`) name each image boot
 //! did not load, as information for the host: no bit refuses a mode. Only
 //! the kernel's belt does (`kernel::config::belt`, on the constants a loop
 //! would run on), and it publishes the modes it refuses in
@@ -13,11 +13,11 @@
 //! generation check, so a write the verdict depends on landing mid-job
 //! leaves the job posted.
 
-use osc_protocol::table::{STATUS_FLAG_CALIB_DEFAULTS, STATUS_FLAG_CONFIG_DEFAULTS};
+use osc_servo_abi::table::telemetry::{STATUS_FLAG_CALIB_DEFAULTS, STATUS_FLAG_CONFIG_DEFAULTS};
 
 use crate::regions::calib::addr::pot::{RAW_MAX, RAW_MIN};
 use crate::regions::control::addr::lifecycle::TORQUE_ENABLE;
-use crate::{RegionStorage, Shared, pos_lut};
+use crate::{Shared, pos_lut};
 
 /// What a commit posts for the main loop (`Shared::data_job_run`).
 pub mod job {
@@ -48,8 +48,8 @@ impl Shared {
     pub fn publish_data_state(&self, config: ImageState, calib: ImageState) {
         let bits = (config as u8 * STATUS_FLAG_CONFIG_DEFAULTS)
             | (calib as u8 * STATUS_FLAG_CALIB_DEFAULTS);
-        self.table
-            .with_mut(|t| t.telemetry.common.status_flags |= bits);
+        let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
+        self.table.set(f, self.table.get(f) | bits);
     }
 
     /// A committed write `[addr, addr + len)` to what a posted COMMIT's
@@ -82,13 +82,10 @@ impl Shared {
         if self.data_job() == 0 {
             return None;
         }
-        let (torque, raw_min, raw_max) = self.table.with(|t| {
-            (
-                t.control.lifecycle.torque_enable,
-                t.calib.pot.raw_min,
-                t.calib.pot.raw_max,
-            )
-        });
+        use crate::regions::field::{calib::pot, control::lifecycle};
+        let torque = self.table.get(lifecycle::TORQUE_ENABLE);
+        let raw_min = self.table.get(pot::RAW_MIN);
+        let raw_max = self.table.get(pot::RAW_MAX);
         let pos_lut_state = if torque {
             pos_lut::state::REJECT_TORQUE
         } else {
@@ -107,8 +104,10 @@ impl Shared {
         if self.data_gen() != job.generation {
             return false;
         }
-        self.table
-            .with_mut(|t| t.control.pos_lut.pos_lut_state = job.pos_lut_state);
+        self.table.set(
+            crate::regions::field::control::pos_lut::POS_LUT_STATE,
+            job.pos_lut_state,
+        );
         self.data_job_done(job::LUT_COMMIT);
         true
     }
@@ -123,12 +122,13 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use osc_protocol::table::STATUS_SAVE_CLEARS;
+    use crate::test_support::WholeTable;
+    use osc_servo_abi::table::telemetry::STATUS_SAVE_CLEARS;
 
     use super::*;
 
     fn flags(sh: &Shared) -> u8 {
-        sh.table.with(|t| t.telemetry.common.status_flags)
+        sh.table.with_table(|t| t.telemetry.common.status_flags)
     }
 
     #[test]
@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn a_zero_ke_set_names_no_store_bit() {
         let sh = Shared::new();
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.calib.motor.recip_ke_q610 = 0;
             t.calib.motor.ke_vpc_q412 = 0;
         });

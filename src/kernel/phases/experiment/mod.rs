@@ -8,10 +8,10 @@ use super::deadman::Deadman;
 use super::fast::{Command, Drive, Fast};
 use super::loops::faults::FaultLatch;
 use super::loops::limits::flag;
+use crate::Shared;
 use crate::kernel::config::KernelConfig;
 use crate::kernel::{DECIM_SLOW, KernelTiming};
 use crate::regions::control::{ControlLifecycle, Mode};
-use crate::{RegionStorageRaw, Shared};
 
 #[cfg(test)]
 mod tests;
@@ -44,12 +44,8 @@ impl Medium {
         fast: &mut Fast,
         cmd: &mut Command,
     ) {
-        let p = shared.table.region_ptr();
         self.deadman.see(shared);
-        // SAFETY: a read of a transport-owned region - a raw-pointer
-        // volatile block copy, no `&T` formed, an aligned repr(C) block
-        // inside the static table (single-writer contract on `Kernel`).
-        self.life = unsafe { (&raw const (*p).control.lifecycle).read_volatile() };
+        self.life = super::read_lifecycle(shared);
         let life = &self.life;
         // torque_enable 0->1 is the fault ack, and the dead-man starts from
         // the field: a still-present trip re-latches through the detector
@@ -105,20 +101,16 @@ impl Medium {
     /// `limit_flags`; the estimates, the other limits and the thermal
     /// fields keep their boot zero, nothing computes them.
     pub(in crate::kernel) fn publish(&self, shared: &Shared, faults: &FaultLatch, fast: &Fast) {
-        let p = shared.table.region_ptr();
+        use crate::regions::field::telemetry as f;
+        let t = &shared.table;
         // the dead-man stands in for the stall permit lease, so its loaded
         // countdown is the grant the burst arm reads for a seat outside the
         // soft limits (kernel sec 2.7)
         let permit = self.life.torque_enable && self.deadman.loaded();
-        // SAFETY: sole-telemetry-writer contract (`Kernel` doc); volatile
-        // per-field stores.
-        unsafe {
-            (&raw mut (*p).telemetry.refs.current_bias_counts).write_volatile(fast.bias_counts());
-            (&raw mut (*p).telemetry.state.limit_flags).write_volatile(permit as u8 * flag::PERMIT);
-            let md = &raw mut (*p).telemetry.state;
-            (&raw mut (*md).mode_active).write_volatile(Mode::OpenLoop as u8);
-            (&raw mut (*md).fault_code).write_volatile(faults.code());
-            (&raw mut (*p).telemetry.common.fault_flags).write_volatile(faults.mask());
-        }
+        t.set(f::refs::CURRENT_BIAS_COUNTS, fast.bias_counts());
+        t.set(f::state::LIMIT_FLAGS, permit as u8 * flag::PERMIT);
+        t.set(f::state::MODE_ACTIVE, Mode::OpenLoop as u8);
+        t.set(f::state::FAULT_CODE, faults.code());
+        t.set(f::common::FAULT_FLAGS, faults.mask());
     }
 }

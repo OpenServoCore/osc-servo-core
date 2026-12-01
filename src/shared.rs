@@ -5,12 +5,12 @@ use osc_protocol::wire::UID_LEN;
 
 use portable_atomic::{AtomicU8, AtomicU16, Ordering};
 
+use crate::ControlTableCell;
 use crate::persist::ConfigStore;
 use crate::pos_lut::POINTS;
 use crate::regions::TelemetryTick;
 use crate::regions::control::addr::lifecycle::STALL_PERMIT;
 use crate::sensor_frame::Frame;
-use crate::{ControlTableCell, RegionStorage, RegionStorageRaw};
 
 #[repr(C)]
 pub struct Shared {
@@ -90,10 +90,9 @@ impl Shared {
         if addr > STALL_PERMIT || addr.saturating_add(len) <= STALL_PERMIT {
             return;
         }
-        let (permit, torque) = self.table.with(|t| {
-            let l = &t.control.lifecycle;
-            (l.stall_permit, l.torque_enable)
-        });
+        use crate::regions::field::control::lifecycle as f;
+        let permit = self.table.get(f::STALL_PERMIT);
+        let torque = self.table.get(f::TORQUE_ENABLE);
         if permit && torque {
             self.permit_gen.store(
                 self.permit_gen.load(Ordering::Relaxed).wrapping_add(1),
@@ -102,11 +101,37 @@ impl Shared {
         }
     }
 
+    /// A committed set landing `mode` at a value other than the mode in force
+    /// first puts every goal at rest (protocol sec 5.7): duty, current and
+    /// velocity at 0, position at the estimate rounded to the count, inside
+    /// the physical stops. The set's own goals land after, over these. Bus
+    /// dispatch only, ahead of the store, so no medium tick reads the new
+    /// mode beside an old goal.
+    #[cold]
+    #[inline(never)]
+    pub fn goals_at_rest_before(&self, mode: u8) {
+        use crate::regions::field::{config::pos_phys as p, control::lifecycle as l};
+        let t = &self.table;
+        let theta = t.get(crate::regions::field::telemetry::estimates::THETA_HAT_Q16);
+        if t.get(l::MODE) as u8 == mode {
+            return;
+        }
+        t.set(l::GOAL_DUTY, 0);
+        t.set(l::GOAL_CURRENT, 0);
+        t.set(l::GOAL_VELOCITY, 0);
+        t.set(
+            l::GOAL_POSITION,
+            (theta.wrapping_add(1 << 15) >> 16)
+                .max(t.get(p::POS_MIN_PHYS_COUNTS))
+                .min(t.get(p::POS_MAX_PHYS_COUNTS)),
+        );
+    }
+
     /// The table's tick block, where the chip's ADC DMA and tick ISR land
     /// each scan (`TelemetryTick`).
     #[inline(always)]
     pub fn tick_block(&self) -> *mut TelemetryTick {
-        let p = self.table.region_ptr();
+        let p = self.table.as_ptr();
         // SAFETY: in-bounds field projection of the static table.
         unsafe { &raw mut (*p).telemetry.tick }
     }

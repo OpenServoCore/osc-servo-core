@@ -1,9 +1,9 @@
 use super::Medium;
 use super::fast::{Command, Fast};
 use super::loops::faults::{self, FaultLatch};
+use crate::Shared;
 use crate::kernel::DECIM_SLOW;
 use crate::kernel::config::KernelConfig;
-use crate::{RegionStorageRaw, Shared};
 
 impl Medium {
     /// SLOW, every DECIM_SLOW periods, in two stages a period apart, so
@@ -85,12 +85,10 @@ impl Medium {
         } else {
             r_hat as u32
         };
-        let p = shared.table.region_ptr();
-        // SAFETY: sole-telemetry-writer contract (`Kernel` doc); volatile
-        // store.
-        unsafe {
-            (&raw mut (*p).telemetry.estimates.r_hat_q12).write_volatile(r_hat);
-        }
+        shared.table.set(
+            crate::regions::field::telemetry::estimates::R_HAT_Q12,
+            r_hat,
+        );
     }
 
     /// The overtemperature fault on the last estimate: UNSET_CC sits under

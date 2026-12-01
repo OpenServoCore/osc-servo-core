@@ -14,7 +14,7 @@ pub mod kernel;
 
 /// Firmware version stamped into the identity block (protocol sec 5.4): this
 /// crate's Cargo version packed 5.5.6, the number the bootloader reports too.
-pub const FIRMWARE_VERSION: u16 = osc_protocol::version::pack_version(
+pub const FIRMWARE_VERSION: u16 = osc_servo_abi::version::pack_version(
     parse_decimal(env!("CARGO_PKG_VERSION_MAJOR")),
     parse_decimal(env!("CARGO_PKG_VERSION_MINOR")),
     parse_decimal(env!("CARGO_PKG_VERSION_PATCH")),
@@ -27,11 +27,11 @@ const _: () = assert!(
     "Cargo version exceeds the 5.5.6 packing"
 );
 
-// The protocol block constants name this layout (protocol sec 5.4).
+// The abi's block constants name this layout (protocol sec 5.4).
 const _: () = assert!(
-    parse_decimal(env!("CARGO_PKG_VERSION_MAJOR")) == osc_protocol::table::LAYOUT_MAJOR
-        && parse_decimal(env!("CARGO_PKG_VERSION_MINOR")) == osc_protocol::table::LAYOUT_MINOR,
-    "the firmware's major.minor is not the layout osc_protocol::table names"
+    parse_decimal(env!("CARGO_PKG_VERSION_MAJOR")) == osc_servo_abi::table::LAYOUT_MAJOR
+        && parse_decimal(env!("CARGO_PKG_VERSION_MINOR")) == osc_servo_abi::table::LAYOUT_MINOR,
+    "the firmware's major.minor is not the layout osc_servo_abi::table names"
 );
 
 const fn parse_decimal(s: &str) -> u8 {
@@ -45,21 +45,23 @@ const fn parse_decimal(s: &str) -> u8 {
     v
 }
 
+pub mod identity;
 pub mod log;
 pub mod math;
 pub mod persist;
 pub mod pos_lut;
-pub mod regions;
+use osc_servo_abi::table as regions;
 pub mod sensor_frame;
 pub mod services;
 pub mod shared;
 pub mod tel;
+#[cfg(test)]
+mod test_support;
 pub mod traits;
 
-pub use control_table::{
-    Error, Region, RegionStorage, RegionStorageRaw, StagedWrites, ValidationKind,
-};
+pub use control_table::{Error, StagedWrites, ValidationKind};
 pub use data_state::ImageState;
+pub use identity::SeedIdentity;
 pub use kernel::{Kernel, KernelTiming};
 pub use persist::{ConfigStore, StoreError};
 pub use regions::config::{BaudRate, ConfigDefaults, ProtectionDefaults, ProtectionSeed};
@@ -76,6 +78,6 @@ pub use sensor_frame::{Frame, SensorFrame};
 pub use services::bus::{Dispatcher, Session};
 pub use shared::Shared;
 pub use traits::{
-    Capabilities, ControlIo, Dispatch, Dispatched, Motor, MotorCmd, Reboot, Reply, Request,
-    RequestCtx, SendError, Sensors, Status, TelStream,
+    Capabilities, ControlIo, Dispatch, Dispatched, Motor, MotorCmd, Payload, Reboot, Reply,
+    Request, RequestCtx, SendError, Sensors, Status, TelStream,
 };

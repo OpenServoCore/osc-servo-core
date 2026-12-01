@@ -27,34 +27,7 @@ pub fn select(drive_ticks: u32, i_floor: u16, v_floor: u16) -> WindowSel {
     }
 }
 
-/// Band width of `SettleGain`, 8 ticks.
-const SETTLE_BAND_SHIFT: u32 = 3;
-
-/// Board data: the inverse of the shunt amplifier's step response at the
-/// sample instant, by drive width. A window shorter than the amplifier
-/// takes to settle samples the shunt short of its plateau by a fraction
-/// the width alone fixes; the gain restores it.
-#[derive(Copy, Clone)]
-pub struct SettleGain {
-    /// Drive width (TIM1 ticks) the first band starts at; narrower windows
-    /// take the first band.
-    pub start_ticks: u16,
-    /// Q15 gain (1.0 = 32768) per 8-tick band from `start_ticks`; windows
-    /// past the last band read at unity.
-    pub q15: &'static [u16],
-}
-
-impl SettleGain {
-    pub const UNITY: Self = Self {
-        start_ticks: 0,
-        q15: &[],
-    };
-
-    pub fn q15_at(&self, drive_ticks: u32) -> u32 {
-        let band = drive_ticks.saturating_sub(self.start_ticks as u32) >> SETTLE_BAND_SHIFT;
-        self.q15.get(band as usize).map_or(1 << 15, |&g| g as u32)
-    }
-}
+pub use osc_servo_abi::table::calib::SettleGain;
 
 /// Bias-subtracted shunt current from the drive-window scan along the
 /// drive, scaled by the window's settle gain (`SettleGain::q15_at`), or
@@ -229,9 +202,10 @@ pub fn floor_duty(min_ticks: u16, pwm_arr: u16, recip_arr_q24: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SensorFrame;
     use crate::adc::{ADC_WIDE_SLOTS, wide_q4};
     use crate::regions::TelemetryTick;
-    use crate::{RegionStorage, SensorFrame};
+    use crate::test_support::WholeTable;
 
     /// `f` landed in a tick block of its own.
     fn block(f: &SensorFrame) -> TelemetryTick {
@@ -406,7 +380,7 @@ mod tests {
         let widest = Shared::new();
         widest
             .table
-            .with_mut(|t| t.calib.adc.adc_wide_mid_q4 = [u8::MAX; ADC_WIDE_SLOTS]);
+            .with_table_mut(|t| t.calib.adc.adc_wide_mid_q4 = [u8::MAX; ADC_WIDE_SLOTS]);
         for (sample, bias) in [(u16::MAX, 0), (0, u16::MAX)] {
             let f = SensorFrame {
                 current: sample,
@@ -568,7 +542,8 @@ mod tests {
             0, 1, 7, 8, 9, 15, 16, 23, 24, 25, 100, 160, 200, 247, 248, 255,
         ];
         let sh = Shared::new();
-        sh.table.with_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
+        sh.table
+            .with_table_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
         let mut added = 0;
         for code in 0..=ADC_MAX {
             let mid = ((wide_q4(code, &map) as i32) + 8) >> 4;

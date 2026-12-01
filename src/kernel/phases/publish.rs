@@ -1,37 +1,34 @@
 use super::Medium;
 use super::fast::Fast;
 use super::loops::faults::FaultLatch;
+use crate::Shared;
 use crate::estimator::bemf;
-use crate::{RegionStorageRaw, Shared};
 
 impl Medium {
     /// PUBLISH: the estimates, mode and limits; the raw frame and the
     /// tick's conclusions are in the table every tick (`TelemetryTick`).
     pub(in crate::kernel) fn publish(&self, shared: &Shared, faults: &FaultLatch, fast: &Fast) {
-        let p = shared.table.region_ptr();
-        // SAFETY: sole-telemetry-writer contract (`Kernel` doc); volatile
-        // per-field stores.
-        unsafe {
-            (&raw mut (*p).telemetry.refs.current_bias_counts).write_volatile(fast.bias_counts());
-            let e = &raw mut (*p).telemetry.estimates;
-            (&raw mut (*e).theta_hat_q16).write_volatile(self.fusion.theta_q16());
-            (&raw mut (*e).omega_hat_q16).write_volatile(self.omega_hat);
-            (&raw mut (*e).tau_d_counts).write_volatile(self.fusion.tau_d_counts());
-            (&raw mut (*e).i_lim_counts).write_volatile(self.i_lim);
-            (&raw mut (*e).t_winding_cc).write_volatile(self.thermal.t_cc());
-            (&raw mut (*e).vbus_counts).write_volatile(self.vbus.vbus_counts());
-            (&raw mut (*e).omega_bemf_cps)
-                .write_volatile(bemf::omega_cps_i16(self.omega_bemf.unwrap_or(0)));
-            let st = &raw mut (*p).telemetry.state;
-            (&raw mut (*st).mode_active).write_volatile(self.ctl.life.mode as u8);
-            (&raw mut (*st).fault_code).write_volatile(faults.code());
-            (&raw mut (*e).omega_hat_src).write_volatile(self.omega_bemf.is_some() as u8);
-            (&raw mut (*p).telemetry.common.fault_flags).write_volatile(faults.mask());
-            (&raw mut (*st).limit_flags).write_volatile(self.limit_flags);
-            (&raw mut (*e).t_ntc_cc).write_volatile(self.thermal.t_ntc_cc());
-            (&raw mut (*e).therm_flags).write_volatile(self.thermal.flags());
-            #[cfg(feature = "loop-margin")]
-            (&raw mut (*p).telemetry.inject.bench_omega_ref_q16).write_volatile(self.omega_ref_q16);
-        }
+        use crate::regions::field::telemetry as f;
+        let t = &shared.table;
+        t.set(f::refs::CURRENT_BIAS_COUNTS, fast.bias_counts());
+        t.set(f::estimates::THETA_HAT_Q16, self.fusion.theta_q16());
+        t.set(f::estimates::OMEGA_HAT_Q16, self.omega_hat);
+        t.set(f::estimates::TAU_D_COUNTS, self.fusion.tau_d_counts());
+        t.set(f::estimates::I_LIM_COUNTS, self.i_lim);
+        t.set(f::estimates::T_WINDING_CC, self.thermal.t_cc());
+        t.set(f::estimates::VBUS_COUNTS, self.vbus.vbus_counts());
+        t.set(
+            f::estimates::OMEGA_BEMF_CPS,
+            bemf::omega_cps_i16(self.omega_bemf.unwrap_or(0)),
+        );
+        t.set(f::state::MODE_ACTIVE, self.ctl.life.mode as u8);
+        t.set(f::state::FAULT_CODE, faults.code());
+        t.set(f::estimates::OMEGA_HAT_SRC, self.omega_bemf.is_some() as u8);
+        t.set(f::common::FAULT_FLAGS, faults.mask());
+        t.set(f::state::LIMIT_FLAGS, self.limit_flags);
+        t.set(f::estimates::T_NTC_CC, self.thermal.t_ntc_cc());
+        t.set(f::estimates::THERM_FLAGS, self.thermal.flags());
+        #[cfg(feature = "loop-margin")]
+        t.set(f::inject::BENCH_OMEGA_REF_Q16, self.omega_ref_q16);
     }
 }

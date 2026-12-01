@@ -8,8 +8,9 @@ use crate::kernel::phases::loops::faults;
 use crate::kernel::phases::loops::limits::flag;
 use crate::kernel::{DECIM_MED, DECIM_SLOW, Kernel, KernelTiming, phase};
 use crate::regions::control::Mode;
+use crate::test_support::WholeTable;
 use crate::traits::{ControlIo, Motor, MotorCmd, Sensors, TelStream};
-use crate::{ControlTable, RegionStorage, SensorFrame, Shared, adc};
+use crate::{ControlTable, SensorFrame, Shared, adc};
 
 const BIAS: u16 = 2048;
 const ARR: u16 = 1200;
@@ -88,7 +89,7 @@ fn last_cmd(k: &Kernel<FakeIo, FakeTel>) -> MotorCmd {
 /// The rig: a 4-window trip at 2400 counts, the shunt and the taps read
 /// from 100 ticks of drive, torque off at boot.
 fn seed(shared: &Shared) {
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         let c = &mut t.config;
         c.loop_current.duty_max_q15 = 32767;
         c.limits.current_limit_counts = 1200;
@@ -108,7 +109,7 @@ fn seed(shared: &Shared) {
 /// A committed CONFIG write, as the dispatcher lands it.
 fn write_config(sh: &Shared, f: impl FnOnce(&mut ControlTable)) {
     sh.config_commit_begin();
-    sh.table.with_mut(f);
+    sh.table.with_table_mut(f);
     sh.config_commit_end();
 }
 
@@ -148,7 +149,7 @@ fn fault(k: &Kernel<FakeIo, FakeTel>) -> u8 {
 
 /// Torque on at the goal with the mode byte Position, as a tool left it.
 fn torque_on(sh: &Shared, goal: i16, deadman: u16) {
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         let l = &mut t.control.lifecycle;
         l.torque_enable = true;
         l.mode = Mode::Position;
@@ -180,13 +181,14 @@ fn openloop_duty_is_the_goal() {
         other => panic!("expected Drive, got {other:?}"),
     }
     assert_eq!(k.duty_q15(), GOAL);
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(t.telemetry.state.mode_active, Mode::OpenLoop as u8);
         assert_eq!(t.telemetry.state.fault_code, faults::CODE_NONE);
         assert_eq!(t.telemetry.common.fault_flags, 0);
     });
     // the other way round, in the wiring's frame
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -GOAL);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = -GOAL);
     run_to(&mut k, &sh, frame(2000, BIAS), phase::CONTROL);
     scan(&mut k, &sh, frame(2000, BIAS), 2);
     assert!(matches!(
@@ -231,16 +233,16 @@ fn the_trip_coasts_and_the_ack_rearms() {
         k.on_scan(over, &sh);
         assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     }
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(t.telemetry.common.fault_flags, faults::BIT_OVER_CURRENT);
         assert_eq!(t.telemetry.state.fault_code, faults::CODE_OVER_CURRENT);
         assert_eq!(t.telemetry.state.mode_active, Mode::OpenLoop as u8);
     });
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     scan(&mut k, &sh, over, DECIM_MED as u32);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     run_to(&mut k, &sh, over, phase::CONTROL);
     assert_eq!(fault(&k), faults::BIT_OVER_CURRENT);
     k.on_scan(over, &sh);
@@ -288,7 +290,7 @@ fn the_deadman_counts_bus_silence() {
     assert!(drives(&k));
     lapses(&mut k, &sh, f);
     run_to(&mut k, &sh, f, phase::SPARE_A);
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(t.telemetry.state.fault_code, faults::CODE_DEADMAN);
         assert_eq!(t.telemetry.common.fault_flags, faults::BIT_DEADMAN);
     });
@@ -296,11 +298,11 @@ fn the_deadman_counts_bus_silence() {
     // torque off clears the count; the enable edge at tick 410 restarts
     // 400 ticks: the 40th RAIL after it is tick 805
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     run_to(&mut k, &sh, f, phase::SLOW);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     run_to(&mut k, &sh, f, phase::CONTROL);
     assert_eq!(fault(&k), faults::BIT_DEADMAN);
     scan(&mut k, &sh, f, 395);
@@ -359,7 +361,7 @@ fn the_deadman_reloads_a_field_written_under_torque() {
     };
     let write = |sh: &Shared, ticks: u16| {
         sh.table
-            .with_mut(|t| t.control.lifecycle.bus_deadman_ticks = ticks);
+            .with_table_mut(|t| t.control.lifecycle.bus_deadman_ticks = ticks);
         sh.bus_touch();
     };
 
@@ -400,7 +402,7 @@ fn the_deadman_reloads_a_field_written_under_torque() {
 #[test]
 fn the_deadman_publishes_the_permit_grant() {
     let f = frame(2000, BIAS);
-    let flags = |sh: &Shared| sh.table.with(|t| t.telemetry.state.limit_flags);
+    let flags = |sh: &Shared| sh.table.with_table(|t| t.telemetry.state.limit_flags);
 
     let sh = Shared::new();
     seed(&sh);
@@ -419,7 +421,7 @@ fn the_deadman_publishes_the_permit_grant() {
     let mut k = kernel();
     scan(&mut k, &sh, f, 100);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     run_to(&mut k, &sh, f, phase::SPARE_A);
     assert_eq!(flags(&sh), 0, "torque off drops the grant");
 
@@ -471,7 +473,9 @@ fn the_zero_takes_one_sample_a_period_at_publish() {
                     model.update(zero, (far.current_trough as u32) << adc::ADC_Q4_SHIFT),
                     "{zero:?} tick {tick}"
                 );
-                let published = sh.table.with(|t| t.telemetry.refs.current_bias_counts);
+                let published = sh
+                    .table
+                    .with_table(|t| t.telemetry.refs.current_bias_counts);
                 assert_eq!(published, after, "{zero:?} tick {tick}");
             } else {
                 assert_eq!(after, before, "{zero:?} tick {tick}");
@@ -506,7 +510,7 @@ fn an_unfed_zero_is_stale_after_stale_periods_of_slow() {
     assert!(matches!(last_cmd(&k), MotorCmd::Brake));
     assert_eq!(k.phase, phase::CONTROL);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     // one tick of `f`; whether it ran the aging step
     let step = |k: &mut Kernel<FakeIo, FakeTel>, f: SensorFrame| {
         let (next, before) = (k.phase, k.medium.slow_periods);
@@ -559,7 +563,7 @@ fn a_wide_code_reads_mid_band_and_the_trip_follows() {
         torque_on(&sh, 8000, 0);
         let mut k = kernel();
         scan(&mut k, &sh, f, 10 * DECIM_MED as u32);
-        sh.table.with(|t| {
+        sh.table.with_table(|t| {
             let b = &t.telemetry.tick;
             assert_eq!(
                 (b.current_raw, b.vmotor_a, b.vmotor_b, b.current_trough),
@@ -627,7 +631,7 @@ fn publish_is_the_truth() {
     torque_on(&sh, 8000, 0);
     let mut k = kernel();
     scan(&mut k, &sh, frame(1234, BIAS + 300), 4 * DECIM_MED as u32);
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(t.telemetry.tick.pos, 1234);
         assert_eq!(t.telemetry.tick.i_tick_counts, 300);
         assert_eq!(t.telemetry.refs.current_bias_counts, BIAS);
@@ -655,7 +659,7 @@ fn publish_is_the_truth() {
         assert_eq!(t.telemetry.estimates.therm_flags, 0);
     });
     scan(&mut k, &sh, frame(1234, BIAS + 3000), 2 * DECIM_MED as u32);
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(t.telemetry.state.fault_code, faults::CODE_OVER_CURRENT);
         assert_eq!(t.telemetry.common.fault_flags, faults::BIT_OVER_CURRENT);
         assert_eq!(t.telemetry.state.limit_flags, 0);

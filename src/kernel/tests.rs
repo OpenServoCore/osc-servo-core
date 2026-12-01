@@ -12,8 +12,9 @@ use crate::math::q_mul;
 use crate::regions::config::{StallResponse, ms_ticks};
 use crate::regions::control::Mode;
 use crate::regions::telemetry::tick_flag;
+use crate::test_support::WholeTable;
 use crate::traits::{ControlIo, Motor, MotorCmd, Sensors, TelStream};
-use crate::{ControlTable, RegionStorage, SensorFrame, Shared, TelemetryTick};
+use crate::{ControlTable, SensorFrame, Shared, TelemetryTick};
 use crate::{adc, pos_lut};
 
 const BIAS: u16 = 2048;
@@ -83,7 +84,7 @@ fn last_cmd(k: &Kernel<FakeIo>) -> MotorCmd {
 
 /// Hand-stable rig baseline; tests override per case via `with_mut`.
 fn seed(shared: &Shared) {
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         let c = &mut t.config;
         c.pos_soft.pos_min_soft_counts = 0;
         c.pos_soft.pos_max_soft_counts = 4095;
@@ -142,7 +143,7 @@ fn seed(shared: &Shared) {
 /// changes under an odd configuration count, even again after.
 fn write_config(sh: &Shared, f: impl FnOnce(&mut ControlTable)) {
     sh.config_commit_begin();
-    sh.table.with_mut(f);
+    sh.table.with_table_mut(f);
     sh.config_commit_end();
 }
 
@@ -170,7 +171,7 @@ fn frame(pos: u16, current: u16) -> SensorFrame {
 /// Ticks `f` until the applied duty equals `goal_duty`: OpenLoop duty above
 /// the window floor slews there at `duty_limit::UP_Q15` per tick.
 fn settle<T: TelStream>(k: &mut Kernel<FakeIo, T>, sh: &Shared, f: SensorFrame) {
-    let goal = sh.table.with(|t| t.control.lifecycle.goal_duty);
+    let goal = sh.table.with_table(|t| t.control.lifecycle.goal_duty);
     for _ in 0..1000 {
         if k.fast.duty_q15 == goal {
             return;
@@ -220,7 +221,7 @@ fn torque_off_disables_and_estimators_still_track() {
     let err = (k.medium.fusion.theta_q16() - (1000 << 16)).abs();
     assert!(err < 5 << 16, "theta_hat={}", k.medium.fusion.theta_q16());
     // published while disabled
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(
             t.telemetry.estimates.theta_hat_q16,
             k.medium.fusion.theta_q16()
@@ -236,7 +237,7 @@ fn enable_edge_reseeds_without_transient() {
     for _ in 0..2000 {
         k.on_scan(frame(2000, BIAS), &sh);
     }
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 2000;
     });
@@ -278,7 +279,7 @@ fn enable_edge_clears_hand_era_tau_d() {
     );
     // enable at rest: fusion reseeds, so the collision check never sees the
     // stale disturbance and STALL must not latch
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 0;
@@ -294,7 +295,7 @@ fn enable_edge_clears_hand_era_tau_d() {
 fn endstop_allows_retreat_from_the_wall() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 120;
@@ -315,7 +316,7 @@ fn endstop_allows_retreat_from_the_wall() {
     // Reverse drive puts the rail on vmotor_b, so va - vb flips with the
     // command (the bemf sign convention).
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_current = -120);
+        .with_table_mut(|t| t.control.lifecycle.goal_current = -120);
     let mut rev = frame(4095, BIAS);
     (rev.vmotor_a, rev.vmotor_a_trough) = (40, 40);
     (rev.vmotor_b, rev.vmotor_b_trough) = (3000, 3000);
@@ -340,7 +341,7 @@ const PAST_WALL: u16 = 3500;
 
 fn permit_rig(sh: &Shared) -> Kernel<FakeIo> {
     seed(sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.torque_enable = true;
         t.config.pos_soft.pos_max_soft_counts = 3000;
@@ -363,7 +364,7 @@ fn permit_rig(sh: &Shared) -> Kernel<FakeIo> {
 fn write_permit(sh: &Shared) {
     use crate::regions::control::addr::lifecycle::STALL_PERMIT;
     sh.table
-        .with_mut(|t| t.control.lifecycle.stall_permit = true);
+        .with_table_mut(|t| t.control.lifecycle.stall_permit = true);
     sh.permit_after_commit(STALL_PERMIT, 1);
 }
 
@@ -394,7 +395,7 @@ fn permit_lease_expires_without_a_host() {
         "lease lasted {lapse} ticks"
     );
     assert!(
-        sh.table.with(|t| t.control.lifecycle.stall_permit),
+        sh.table.with_table(|t| t.control.lifecycle.stall_permit),
         "the request byte is the host's: the kernel never clears it"
     );
     for _ in 0..SEC {
@@ -429,7 +430,7 @@ fn permit_rewrite_extends_the_lease() {
     }
     assert!(permit_live(&k));
     sh.table
-        .with_mut(|t| t.control.lifecycle.stall_permit = false);
+        .with_table_mut(|t| t.control.lifecycle.stall_permit = false);
     for _ in 0..DECIM_MED {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
     }
@@ -446,18 +447,18 @@ fn torque_off_drops_the_permit() {
     }
     assert!(permit_live(&k));
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..2 * DECIM_MED {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
     }
     // re-enabled well inside the second the grant had left
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     for _ in 0..SEC {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
         assert!(!permit_live(&k), "the lease outlived torque off");
     }
-    assert!(sh.table.with(|t| t.control.lifecycle.stall_permit));
+    assert!(sh.table.with_table(|t| t.control.lifecycle.stall_permit));
 }
 
 #[test]
@@ -465,7 +466,7 @@ fn permit_written_with_torque_off_never_grants() {
     let sh = Shared::new();
     let mut k = permit_rig(&sh);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..2 * DECIM_MED {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
     }
@@ -473,7 +474,7 @@ fn permit_written_with_torque_off_never_grants() {
     // torque back on before the next MEDIUM pass: the request alone, never
     // rewritten under torque, is no grant
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     for _ in 0..2 * SEC {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
         assert!(!permit_live(&k), "a torque-off request granted a lease");
@@ -485,7 +486,7 @@ fn permit_written_with_torque_off_never_grants() {
 /// OpenLoop under torque from the boot tick, `bus_deadman_ticks` at `field`.
 fn deadman_seed(sh: &Shared, field: u16) {
     seed(sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         let l = &mut t.control.lifecycle;
         l.torque_enable = true;
         l.mode = Mode::OpenLoop;
@@ -564,7 +565,7 @@ mod deadman {
         assert!(drives(&k));
         lapses(&mut k, &sh, f);
         run_to(&mut k, &sh, f, phase::SPARE_A);
-        sh.table.with(|t| {
+        sh.table.with_table(|t| {
             assert_eq!(t.telemetry.state.fault_code, faults::CODE_DEADMAN);
             assert_eq!(t.telemetry.common.fault_flags, faults::BIT_DEADMAN);
         });
@@ -578,11 +579,11 @@ mod deadman {
         // torque off, then the enable edge at the CONTROL of tick 1420:
         // the 40th CONTROL after it is tick 1820
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
         run_to(&mut k, &sh, f, phase::SLOW);
         assert!(matches!(k.io.motor.last, Some(MotorCmd::Disabled)));
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         run_to(&mut k, &sh, f, phase::CONTROL);
         assert_eq!(k.faults.mask(), faults::BIT_DEADMAN);
         scan(&mut k, &sh, f, 400);
@@ -636,7 +637,7 @@ mod deadman {
         let mut k = rig(&sh, 0);
         scan(&mut k, &sh, f, 2);
         sh.table
-            .with_mut(|t| t.control.lifecycle.bus_deadman_ticks = 400);
+            .with_table_mut(|t| t.control.lifecycle.bus_deadman_ticks = 400);
         sh.bus_touch();
         scan(&mut k, &sh, f, 2 * DECIM_MED as u32);
         assert!(drives(&k), "a field written under torque trips nothing");
@@ -664,7 +665,7 @@ mod deadman {
         /// run to the cruise.
         fn inject_rig(sh: &Shared, cfg: impl FnOnce(&mut ControlTable)) -> K {
             let mut k = rig(sh, u16::MAX);
-            sh.table.with_mut(|t| {
+            sh.table.with_table_mut(|t| {
                 let l = &mut t.control.lifecycle;
                 l.mode = Mode::Velocity;
                 l.goal_velocity = CRUISE;
@@ -687,7 +688,9 @@ mod deadman {
         fn period(k: &mut K, sh: &Shared, f: SensorFrame) -> i32 {
             k.on_scan(f, sh);
             run_to(k, sh, f, phase::SPARE_A);
-            let u = sh.table.with(|t| t.telemetry.inject.bench_omega_ref_q16);
+            let u = sh
+                .table
+                .with_table(|t| t.telemetry.inject.bench_omega_ref_q16);
             assert_eq!(u, k.medium.omega_ref_q16, "PUBLISH carries the reference");
             u - k.medium.traj.omega_star_q16()
         }
@@ -891,7 +894,7 @@ fn the_injection_fields_are_ignored_without_the_feature() {
     let f = frame(2000, BIAS);
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         let l = &mut t.control.lifecycle;
         l.torque_enable = true;
         l.mode = Mode::Velocity;
@@ -906,13 +909,13 @@ fn the_injection_fields_are_ignored_without_the_feature() {
         k.on_scan(f, &sh);
         assert_eq!(k.medium.omega_ref_q16, k.medium.traj.omega_star_q16());
         sh.table
-            .with(|t| assert_eq!(t.telemetry.inject.bench_omega_ref_q16, 0));
+            .with_table(|t| assert_eq!(t.telemetry.inject.bench_omega_ref_q16, 0));
     }
     assert_eq!(k.medium.omega_ref_q16, 1000 << 16);
 }
 
 fn limit_flags(sh: &Shared) -> u8 {
-    sh.table.with(|t| t.telemetry.state.limit_flags)
+    sh.table.with_table(|t| t.telemetry.state.limit_flags)
 }
 
 #[test]
@@ -923,7 +926,7 @@ fn limit_flags_name_the_governor() {
     // the base there, so every window reads the overage)
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_duty = 8000;
@@ -946,7 +949,7 @@ fn limit_flags_name_the_governor() {
     // standing (the held current stays over the release)
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_current = 1200;
@@ -966,7 +969,7 @@ fn limit_flags_name_the_governor() {
     }
     assert_eq!(limit_flags(&sh), flag::CEILING | flag::YIELD);
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_current = 100);
+        .with_table_mut(|t| t.control.lifecycle.goal_current = 100);
     for _ in 0..2 * DECIM_MED {
         k.on_scan(frame(2000, BIAS + 400), &sh);
     }
@@ -978,7 +981,7 @@ fn limit_flags_name_the_governor() {
     // sag into the band; each names itself
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_velocity = 1000;
@@ -990,8 +993,11 @@ fn limit_flags_name_the_governor() {
         k.on_scan(frame(2000, BIAS), &sh);
     }
     assert_eq!(limit_flags(&sh) & !flag::CEILING, flag::GOAL);
-    assert_eq!(sh.table.with(|t| t.telemetry.estimates.i_lim_counts), 400);
-    sh.table.with_mut(|t| {
+    assert_eq!(
+        sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
+        400
+    );
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
     });
@@ -1004,14 +1010,20 @@ fn limit_flags_name_the_governor() {
         0,
         "a left-behind goal caps no OpenLoop drive"
     );
-    assert_eq!(sh.table.with(|t| t.telemetry.estimates.i_lim_counts), 1200);
+    assert_eq!(
+        sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
+        1200
+    );
     // 400 counts held for 156 SLOW periods (2.5 s) against a 300-count
     // yield current: nothing folds on the heat alone
     for _ in 0..DECIM_MED as u32 * DECIM_SLOW as u32 * 156 {
         k.on_scan(frame(2000, BIAS + 400), &sh);
     }
     assert_eq!(limit_flags(&sh), 0);
-    assert_eq!(sh.table.with(|t| t.telemetry.estimates.i_lim_counts), 1200);
+    assert_eq!(
+        sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
+        1200
+    );
     // the rail halfway into the band
     let mut sag = frame(2000, BIAS + 400);
     sag.vbus_raw = vbus_raw(2300);
@@ -1019,7 +1031,7 @@ fn limit_flags_name_the_governor() {
         k.on_scan(sag, &sh);
     }
     assert_eq!(limit_flags(&sh), flag::RAIL);
-    let (sagged, vbus) = sh.table.with(|t| {
+    let (sagged, vbus) = sh.table.with_table(|t| {
         let e = &t.telemetry.estimates;
         (e.i_lim_counts as i32, e.vbus_counts as i32)
     });
@@ -1042,7 +1054,7 @@ fn limit_flags_name_the_governor() {
     }
     assert_eq!(limit_flags(&sh), flag::PERMIT);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..DECIM_MED {
         k.on_scan(frame(PAST_WALL, BIAS), &sh);
     }
@@ -1059,13 +1071,13 @@ fn a_rail_under_the_floor_folds_and_never_faults() {
 
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8192;
     });
     let mut k = kernel();
-    let i_lim = |sh: &Shared| sh.table.with(|t| t.telemetry.estimates.i_lim_counts);
+    let i_lim = |sh: &Shared| sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts);
     // sagged rail on the direct tap; the terminal taps are irrelevant
     let mut sagged = frame(2000, BIAS);
     sagged.vbus_raw = vbus_raw(1000);
@@ -1082,7 +1094,7 @@ fn a_rail_under_the_floor_folds_and_never_faults() {
     for _ in 0..200 * DECIM_MED as u32 {
         k.on_scan(band, &sh);
     }
-    let v = sh.table.with(|t| t.telemetry.estimates.vbus_counts) as i32;
+    let v = sh.table.with_table(|t| t.telemetry.estimates.vbus_counts) as i32;
     let want = (v - RAIL_FLOOR as i32) * 6;
     assert_eq!(limit_flags(&sh), flag::RAIL);
     assert!(
@@ -1098,7 +1110,7 @@ fn a_rail_under_the_floor_folds_and_never_faults() {
     assert_eq!((limit_flags(&sh), i_lim(&sh)), (0, 1200));
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     // EWMA truncation tail: settles within 1 count of the rail
-    let v = sh.table.with(|t| t.telemetry.estimates.vbus_counts) as i32;
+    let v = sh.table.with_table(|t| t.telemetry.estimates.vbus_counts) as i32;
     assert!((v - 3000).abs() <= 1, "vbus_counts={v}");
 }
 
@@ -1111,7 +1123,7 @@ fn the_rail_fold_floor_is_the_boards() {
     let i_lim_over = |floor: u16| {
         let sh = Shared::new();
         seed(&sh);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.torque_enable = true;
             t.control.lifecycle.mode = Mode::OpenLoop;
             t.control.lifecycle.goal_duty = 8192;
@@ -1131,7 +1143,7 @@ fn the_rail_fold_floor_is_the_boards() {
         for _ in 0..400 * DECIM_MED as u32 {
             k.on_scan(f, &sh);
         }
-        let (i_lim, v) = sh.table.with(|t| {
+        let (i_lim, v) = sh.table.with_table(|t| {
             let e = &t.telemetry.estimates;
             (e.i_lim_counts as i32, e.vbus_counts as i32)
         });
@@ -1154,7 +1166,7 @@ fn the_rail_fold_floor_is_the_boards() {
 fn oc_latch_forces_disabled_despite_torque_enable() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 16000;
@@ -1178,7 +1190,7 @@ fn oc_latch_forces_disabled_despite_torque_enable() {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
         assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     }
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(t.telemetry.common.fault_flags, faults::BIT_OVER_CURRENT);
         assert_eq!(t.telemetry.state.fault_code, faults::CODE_OVER_CURRENT);
         assert_eq!(t.telemetry.state.mode_active, Mode::OpenLoop as u8);
@@ -1189,7 +1201,7 @@ fn oc_latch_forces_disabled_despite_torque_enable() {
 fn ack_clears_then_relatches_while_condition_persists() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 16000;
@@ -1205,12 +1217,12 @@ fn ack_clears_then_relatches_while_condition_persists() {
     // ack: drop then raise torque_enable, each seen at a CONTROL phase; the
     // ack lands at the CONTROL phase after the raise, not before
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..DECIM_MED {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
     }
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     while k.phase != 0 {
         k.on_scan(frame(2000, BIAS + 3000), &sh);
         assert_eq!(k.faults.mask(), faults::BIT_OVER_CURRENT);
@@ -1233,7 +1245,7 @@ fn ack_clears_then_relatches_while_condition_persists() {
 fn oc_gap_rearms_the_window() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 16000;
@@ -1262,7 +1274,7 @@ fn oc_gap_rearms_the_window() {
 fn openloop_duty_passthrough_clamped() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -1290,7 +1302,7 @@ fn openloop_duty_passthrough_clamped() {
 fn duty_max_write_caps_the_closed_loop_at_the_rail_phase() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         unfolded(t);
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
@@ -1324,7 +1336,7 @@ fn duty_max_write_caps_the_closed_loop_at_the_rail_phase() {
 fn openloop_zero_duty_drives_zero_when_brake_flag_clear() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 0;
@@ -1343,7 +1355,7 @@ fn openloop_zero_duty_drives_zero_when_brake_flag_clear() {
 fn openloop_zero_goal_drops_the_held_current() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -1354,7 +1366,8 @@ fn openloop_zero_goal_drops_the_held_current() {
     assert_eq!(k.fast.i_meas_last, 200);
     // the coast drives nothing: the held current reads 0 from the tick
     // the zero goal lands, not the last driven sample
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 0);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 0);
     run_to(&mut k, &sh, frame(2000, BIAS + 200), 0);
     k.on_scan(frame(2000, BIAS + 200), &sh);
     k.on_scan(frame(2000, BIAS + 200), &sh);
@@ -1366,7 +1379,7 @@ fn openloop_zero_goal_drops_the_held_current() {
 fn openloop_zero_duty_brakes_when_flag_set() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 0;
@@ -1383,7 +1396,7 @@ fn openloop_zero_duty_brakes_when_flag_set() {
 fn openloop_endstop_brakes_instead_of_coasting() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -1398,7 +1411,8 @@ fn openloop_endstop_brakes_instead_of_coasting() {
         last_cmd(&k)
     );
     assert_eq!(k.fast.duty_q15, 0);
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = -8000);
     // the goal lands at this CONTROL phase, after its write
     k.on_scan(frame(4095, BIAS), &sh);
     assert!(matches!(last_cmd(&k), MotorCmd::Brake));
@@ -1415,7 +1429,7 @@ fn openloop_endstop_brakes_instead_of_coasting() {
 fn openloop_nonzero_duty_drives_despite_brake_flag() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -1435,7 +1449,7 @@ fn openloop_nonzero_duty_drives_despite_brake_flag() {
 fn the_next_measure_reads_the_written_width() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -1448,7 +1462,7 @@ fn the_next_measure_reads_the_written_width() {
     assert_eq!(ticks as u32, window::drive_ticks(8000, ARR));
     assert_eq!(k.fast.ticks, ticks);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     run_to(&mut k, &sh, frame(2000, BIAS), 0);
     k.on_scan(frame(2000, BIAS), &sh);
     k.on_scan(frame(2000, BIAS), &sh);
@@ -1478,7 +1492,7 @@ fn written_duty(k: &Kernel<FakeIo>) -> i16 {
 }
 
 fn reversed(sh: &Shared, mode: Mode) {
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = mode;
         t.config.limits.drive_polarity = false;
@@ -1490,7 +1504,8 @@ fn reversed_polarity_endstop_stays_positional() {
     let sh = Shared::new();
     seed(&sh);
     reversed(&sh, Mode::OpenLoop);
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 8000);
     let mut k = kernel();
     // +duty is still the outbound push at the top wall
     for _ in 0..400 {
@@ -1498,7 +1513,8 @@ fn reversed_polarity_endstop_stays_positional() {
     }
     assert!(matches!(last_cmd(&k), MotorCmd::Brake));
     assert_eq!(k.fast.duty_q15, 0);
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = -8000);
     for _ in 0..400 {
         k.on_scan(frame(4095, BIAS), &sh);
     }
@@ -1512,7 +1528,8 @@ fn reversed_polarity_negates_the_openloop_write() {
     let sh = Shared::new();
     seed(&sh);
     reversed(&sh, Mode::OpenLoop);
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 8000);
     let mut k = kernel();
     settle(&mut k, &sh, frame(2000, BIAS));
     k.on_scan(frame(2000, BIAS), &sh);
@@ -1528,7 +1545,7 @@ fn reversed_polarity_negates_the_closed_loop_write() {
     seed(&sh);
     reversed(&sh, Mode::Current);
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_current = 500);
+        .with_table_mut(|t| t.control.lifecycle.goal_current = 500);
     let mut k = kernel();
     for _ in 0..20 {
         k.on_scan(frame(2000, BIAS), &sh);
@@ -1542,7 +1559,8 @@ fn reversed_polarity_negates_vdiff() {
     let sh = Shared::new();
     seed(&sh);
     reversed(&sh, Mode::OpenLoop);
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 8000);
     let mut k = kernel();
     // the tick after the first command samples the window it drove
     to_first_command(&mut k, &sh, frame(2000, BIAS));
@@ -1571,7 +1589,7 @@ fn unfolded(t: &mut ControlTable) {
 fn current_mode_clamps_goal_to_i_lim() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         unfolded(t);
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
@@ -1584,7 +1602,7 @@ fn current_mode_clamps_goal_to_i_lim() {
     // the goal is read at the next CONTROL phase and clamped at the VELOCITY
     // phase after it
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_current = -5000);
+        .with_table_mut(|t| t.control.lifecycle.goal_current = -5000);
     run_to(&mut k, &sh, frame(2000, BIAS), phase::CONTROL);
     run_to(&mut k, &sh, frame(2000, BIAS), phase::VELOCITY);
     assert_eq!(k.medium.i_ref_cc, 1200);
@@ -1599,7 +1617,7 @@ fn current_mode_clamps_goal_to_i_lim() {
 fn current_mode_with_no_speed_gain_delivers_nothing() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.loop_velocity.v_kp_q88 = 0;
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
@@ -1615,7 +1633,7 @@ fn current_mode_with_no_speed_gain_delivers_nothing() {
     }
     assert_eq!(limit_flags(&sh), limits::flag::SPEED);
     assert_eq!(
-        sh.table.with(|t| t.telemetry.estimates.i_lim_counts),
+        sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
         1200,
         "the composed limit is published, not the folded sides"
     );
@@ -1646,7 +1664,7 @@ fn lift(dropped: bool, first: u16, second: u16, oc_trip_counts: u16) -> Lift {
     const FLOOR: u16 = 40;
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = if dropped { 10 } else { 45 };
@@ -1658,7 +1676,7 @@ fn lift(dropped: bool, first: u16, second: u16, oc_trip_counts: u16) -> Lift {
     let rest = frame(2000, BIAS);
     ticks(&mut k, &sh, rest, 20);
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_current = 120);
+        .with_table_mut(|t| t.control.lifecycle.goal_current = 120);
     let mut before = 0;
     for _ in 0..200 {
         before = k.fast.ticks;
@@ -1758,7 +1776,7 @@ fn reversal(first: u16, second: u16, third: u16, oc_trip_counts: u16) -> Reversa
     const FLOOR: u16 = 64;
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 120;
@@ -1857,18 +1875,18 @@ fn reversal_across(stop: Stop, held: u32) -> (u32, [bool; 2]) {
     let sh = Shared::new();
     drive_setup(&sh);
     sh.table
-        .with_mut(|t| t.config.limits.openloop_zero_brake = matches!(stop, Stop::Brake));
+        .with_table_mut(|t| t.config.limits.openloop_zero_brake = matches!(stop, Stop::Brake));
     let mut k = kernel();
     let f = frame(2000, BIAS + 100);
     settle(&mut k, &sh, f);
-    sh.table.with_mut(|t| match stop {
+    sh.table.with_table_mut(|t| match stop {
         Stop::Off => t.control.lifecycle.torque_enable = false,
         _ => t.control.lifecycle.goal_duty = 0,
     });
     let mut stopped = 0;
     loop {
         if stopped >= held {
-            sh.table.with_mut(|t| {
+            sh.table.with_table_mut(|t| {
                 t.control.lifecycle.torque_enable = true;
                 t.control.lifecycle.goal_duty = -8000;
             });
@@ -1909,7 +1927,8 @@ fn a_reversal_across_a_stop_is_no_reading_until_the_winding_settles() {
     for goal in [8000, -8000] {
         let sh = Shared::new();
         drive_setup(&sh);
-        sh.table.with_mut(|t| t.control.lifecycle.goal_duty = goal);
+        sh.table
+            .with_table_mut(|t| t.control.lifecycle.goal_duty = goal);
         let mut k = kernel();
         let f = frame(2000, BIAS + 100);
         while k.fast.ticks == 0 {
@@ -1935,7 +1954,7 @@ fn a_reversal_across_a_stop_is_no_reading_until_the_winding_settles() {
 fn the_motor_write_never_waits_for_the_medium_step() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 120;
@@ -1947,7 +1966,7 @@ fn the_motor_write_never_waits_for_the_medium_step() {
     to_first_command(&mut k, &sh, along);
     ticks(&mut k, &sh, along, 40);
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_current = 200);
+        .with_table_mut(|t| t.control.lifecycle.goal_current = 200);
     run_to(&mut k, &sh, along, phase::CONTROL);
     run_to(&mut k, &sh, along, phase::VELOCITY);
     let held = k.fast.duty_q15;
@@ -1978,7 +1997,7 @@ fn the_command_never_integrates_under_the_shunt_floor() {
     const HELD: u16 = 8;
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = -10;
@@ -2003,7 +2022,8 @@ fn the_command_never_integrates_under_the_shunt_floor() {
 
     // back at zero nothing stands
     let goal = |g: i16, k: &mut Kernel<FakeIo>| {
-        sh.table.with_mut(|t| t.control.lifecycle.goal_current = g);
+        sh.table
+            .with_table_mut(|t| t.control.lifecycle.goal_current = g);
         run_to(k, &sh, rest, phase::CONTROL);
         run_to(k, &sh, rest, phase::VELOCITY);
         ticks(k, &sh, rest, 2);
@@ -2037,7 +2057,7 @@ fn blind_duty(k: &Kernel<FakeIo>, r_q12: i32) -> i16 {
 fn under_the_floor_the_command_is_the_reference_through_the_winding() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 160;
@@ -2082,7 +2102,7 @@ fn the_band_under_the_floor_holds_at_most_the_floors_volts_over_r() {
     for goal in (-120..=120).filter(|&g| g != 0) {
         let sh = Shared::new();
         seed(&sh);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.torque_enable = true;
             t.control.lifecycle.mode = Mode::Current;
             t.calib.timing.i_window_min_ticks = FLOOR;
@@ -2090,7 +2110,7 @@ fn the_band_under_the_floor_holds_at_most_the_floors_volts_over_r() {
         let mut k = kernel();
         ticks(&mut k, &sh, rest, 2 * DECIM_MED as u32);
         sh.table
-            .with_mut(|t| t.control.lifecycle.goal_current = goal);
+            .with_table_mut(|t| t.control.lifecycle.goal_current = goal);
         run_to(&mut k, &sh, rest, phase::CONTROL);
         run_to(&mut k, &sh, rest, phase::VELOCITY);
         k.on_scan(rest, &sh);
@@ -2122,7 +2142,7 @@ fn the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum() {
     let rig = |i_floor: u16| {
         let sh = Shared::new();
         seed(&sh);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.torque_enable = true;
             t.control.lifecycle.mode = Mode::Current;
             // 2.0 x 40 counts = 80 vcounts = 32 ticks
@@ -2149,7 +2169,7 @@ fn the_reference_held_under_the_floor_reaches_no_trip_and_no_back_emf_sum() {
     );
     assert_eq!(k.faults.mask(), 0);
     // a closed half would read (32 x 2960 / 1200 - 2.0 x 35) x 16 c/s
-    let published = sh.table.with(|t| {
+    let published = sh.table.with_table(|t| {
         (
             t.telemetry.estimates.omega_bemf_cps,
             t.telemetry.estimates.omega_hat_src,
@@ -2189,7 +2209,7 @@ fn the_reference_held_under_the_floor_saturates_at_the_fields_width() {
 fn an_unidentified_winding_is_commanded_through_the_loops_own_gain() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 40;
@@ -2221,7 +2241,7 @@ fn an_unidentified_winding_is_commanded_through_the_loops_own_gain() {
 
     // 1.5 x 200 counts = 300 vcounts = 120 ticks: over the floor at once
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_current = 200);
+        .with_table_mut(|t| t.control.lifecycle.goal_current = 200);
     run_to(&mut k, &sh, rest, phase::CONTROL);
     run_to(&mut k, &sh, rest, phase::VELOCITY);
     ticks(&mut k, &sh, rest, 2);
@@ -2235,7 +2255,7 @@ fn an_unidentified_winding_is_commanded_through_the_loops_own_gain() {
 fn the_take_resolves_the_brush_term() {
     let sh = Shared::new();
     seed(&sh);
-    let r = sh.table.with(|t| t.calib.motor.r_q12);
+    let r = sh.table.with_table(|t| t.calib.motor.r_q12);
     let mut k = kernel();
     let rest = frame(2000, BIAS);
     ticks(&mut k, &sh, rest, 2 * DECIM_MED as u32);
@@ -2269,7 +2289,7 @@ const G_WINDOW: u16 = 1423;
 fn window_rig(goal: i16, g: u16) -> Shared {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = goal;
@@ -2309,7 +2329,7 @@ fn the_reading_takes_the_term_off_along_the_drive() {
             let mut taken = 0;
             for _ in 0..n {
                 k.on_scan(f, &sh);
-                let i = sh.table.with(|t| t.telemetry.tick.i_tick_counts) as i32;
+                let i = sh.table.with_table(|t| t.telemetry.tick.i_tick_counts) as i32;
                 let off = 300 - goal.signum() as i32 * i;
                 let whole = (term >> 16) as i32;
                 assert!(off == whole || off == whole + 1, "{g} at {goal}: {off}");
@@ -2333,13 +2353,13 @@ fn the_reading_takes_the_term_off_along_the_drive() {
 fn the_overcurrent_trip_reads_the_uncorrected_current() {
     let sh = window_rig(16000, G_WINDOW);
     let mut k = kernel();
-    let trip = sh.table.with(|t| t.config.limits.oc_trip_counts);
+    let trip = sh.table.with_table(|t| t.config.limits.oc_trip_counts);
     let f = frame(2000, BIAS + trip + 10);
     to_first_command(&mut k, &sh, f);
     for _ in 0..3 {
         k.on_scan(f, &sh);
         assert_eq!(k.faults.mask(), 0);
-        let i = sh.table.with(|t| t.telemetry.tick.i_tick_counts);
+        let i = sh.table.with_table(|t| t.telemetry.tick.i_tick_counts);
         assert!(i > 0 && (i as u16) < trip, "reads {i} under a {trip} trip");
     }
     k.on_scan(f, &sh);
@@ -2425,7 +2445,7 @@ fn seed_estimate(sh: &Shared) {
 }
 
 fn therm(sh: &Shared) -> (i16, u8, u16, i16) {
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         (
             t.telemetry.estimates.t_winding_cc,
             t.telemetry.estimates.therm_flags,
@@ -2498,7 +2518,7 @@ fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
         let sh = Shared::new();
         seed(&sh);
         seed_estimate(&sh);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.torque_enable = false;
             t.calib.thermal.ntc_k1_q88 = k1_q88;
         });
@@ -2516,10 +2536,10 @@ fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
         // the enable, taken at every phase of the SLOW block in turn
         for offset in [0, 1, SLOW / 2, SLOW - 1] {
             sh.table
-                .with_mut(|t| t.control.lifecycle.torque_enable = false);
+                .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
             never_drives(&mut k, &sh, dead, SLOW + offset);
             sh.table
-                .with_mut(|t| t.control.lifecycle.torque_enable = true);
+                .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
             never_drives(&mut k, &sh, dead, 3 * SLOW);
             assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "{ntc_raw}");
             assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
@@ -2538,7 +2558,7 @@ fn a_failed_ntc_faults_at_the_seed_and_never_drives() {
             "latched until an ack"
         );
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         settle(&mut k, &sh, good);
         assert_eq!(k.faults.mask(), 0);
         assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
@@ -2641,7 +2661,7 @@ fn torque_off_lets_the_heat_leak() {
     ticks(&mut k, &sh, hold, HEAT_SETTLE);
     assert_eq!(therm(&sh).0, 5331);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     ticks(&mut k, &sh, frame(2000, BIAS), 1280 * SLOW);
     let (t, flags, i_lim, t_ntc) = therm(&sh);
     assert_eq!((t, flags, t_ntc), (2518, 0, 2500));
@@ -2721,7 +2741,7 @@ fn torque_off_drops_the_heat_mean_within_one_cycle() {
     assert_eq!(k.medium.limits.heats()[0], 160_000);
     to_slow_period(&mut k, &sh, hot, 15);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     to_slow_period(&mut k, &sh, hot, 0);
     assert_eq!(k.medium.limits.heats()[0], 75_000);
     assert_eq!(k.fast.i_meas_last(), 0);
@@ -2778,11 +2798,11 @@ fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
     // inside the period of the latch, the estimate still at the cutoff
     let rest = frame(2000, BIAS);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     never_drives(&mut k, &sh, rest, DECIM_MED as u32);
     assert!(therm(&sh).0 >= 9000);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     never_drives(&mut k, &sh, rest, DECIM_MED as u32);
     assert_eq!(k.faults.mask(), faults::BIT_OVER_TEMP, "the ack relatches");
     assert_eq!(k.faults.code(), faults::CODE_OVER_TEMP);
@@ -2796,17 +2816,17 @@ fn a_hold_that_heats_to_the_cutoff_runs_at_the_cap_and_ends_in_the_latch() {
         "latched until an ack"
     );
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     never_drives(&mut k, &sh, rest, SLOW);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     settle(&mut k, &sh, rest);
     assert_eq!(k.faults.mask(), 0);
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
 }
 
 fn r_hat(sh: &Shared) -> u16 {
-    sh.table.with(|t| t.telemetry.estimates.r_hat_q12)
+    sh.table.with_table(|t| t.telemetry.estimates.r_hat_q12)
 }
 
 /// Ticks `f` through the next SLOW finish and the PUBLISH phase behind it.
@@ -2842,13 +2862,13 @@ fn r_hat_is_the_stored_resistance_with_no_heat_unset_or_on_a_failed_ntc() {
     seed(&sh);
     seed_estimate(&sh);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     let mut k = kernel();
     ticks(&mut k, &sh, frame(2000, BIAS), BASE_FAST_TICKS);
     assert_eq!((therm(&sh).0, r_hat(&sh)), (2500, 8192), "nothing held");
 
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     settle(&mut k, &sh, hot);
     ticks(&mut k, &sh, hot, HEAT_SETTLE);
     assert_eq!((therm(&sh).0, r_hat(&sh)), (5331, 9103));
@@ -2887,7 +2907,7 @@ fn r_hat_rises_with_a_held_current_to_the_warm_factors_value_and_falls_as_it_coo
     assert_eq!(k.medium.thermal.warm_q16(), 7290);
     assert_eq!(r_hat(&sh), 9103);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     ticks(&mut k, &sh, frame(2000, BIAS), 1280 * SLOW);
     assert_eq!((therm(&sh).0, r_hat(&sh)), (2518, 8197));
 }
@@ -2942,7 +2962,9 @@ fn the_boxcar_reads_a_warm_winding_at_the_speed_it_read_cold() {
         settle(&mut k, &sh, f);
         ticks(&mut k, &sh, f, HEAT_SETTLE);
         run_to(&mut k, &sh, f, phase::PUBLISH + 1);
-        let omega = sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps);
+        let omega = sh
+            .table
+            .with_table(|t| t.telemetry.estimates.omega_bemf_cps);
         (therm(&sh).0, r_hat(&sh), omega)
     };
     assert_eq!(read(180, 0), (2500, 8192, 5803), "cold");
@@ -3020,7 +3042,7 @@ fn the_stall_safe_open_loop_duty_stays_on_the_stored_resistance() {
 fn position_error_latches_after_persistence() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 3500;
         t.config.fault_cfg.pos_error_counts = 100;
@@ -3050,7 +3072,7 @@ fn publishes_land_in_the_table() {
     for _ in 0..20 {
         k.on_scan(frame(1234, 2100), &sh);
     }
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         assert_eq!(t.telemetry.tick.pos, 1234);
         assert_eq!(t.telemetry.tick.current_raw, 2100);
         assert_eq!(t.telemetry.tick.vmotor_a, 3000);
@@ -3072,7 +3094,8 @@ fn publishes_land_in_the_table() {
 }
 
 fn published_bias(sh: &Shared) -> u16 {
-    sh.table.with(|t| t.telemetry.refs.current_bias_counts)
+    sh.table
+        .with_table(|t| t.telemetry.refs.current_bias_counts)
 }
 
 /// Control periods for the bias tracker to settle a step to the count: 12
@@ -3114,7 +3137,7 @@ fn trough_bias_tracks_only_inside_slow_drive_windows() {
     };
     // full scale: the idle leg never leaves CCR 0, no off phase. The slew
     // up to it passes through brake troughs, so it runs on the bias.
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = i16::MAX;
@@ -3124,7 +3147,8 @@ fn trough_bias_tracks_only_inside_slow_drive_windows() {
     assert_eq!(drive_duty(&k), Some(i16::MAX));
     assert_eq!(published_bias(&sh), BIAS);
     // a partial window: the trough is the brake phase, the tracker follows
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 8000);
     periods(&mut k, &sh, shifted(), BIAS_SETTLE_PERIODS);
     assert!(matches!(last_cmd(&k), MotorCmd::Drive { .. }));
     assert_eq!(published_bias(&sh), BIAS + 500);
@@ -3134,7 +3158,7 @@ fn trough_bias_tracks_only_inside_slow_drive_windows() {
 fn drifting_trough_bias_leaves_i_meas_flat() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -3168,7 +3192,7 @@ fn drifting_trough_bias_leaves_i_meas_flat() {
 fn bias_feed_ignores_the_current_floor() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.calib.timing.i_window_min_ticks = 40;
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
@@ -3187,7 +3211,8 @@ fn bias_feed_ignores_the_current_floor() {
     ticks(&mut k, &sh, shifted(), 3000);
     assert_eq!(published_bias(&sh), BIAS);
     // 293 drive ticks leave 907: the tracker follows
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 8000);
     periods(&mut k, &sh, shifted(), BIAS_SETTLE_PERIODS);
     assert_eq!(published_bias(&sh), BIAS + 500);
 }
@@ -3233,7 +3258,7 @@ fn torque_off_bias_follows_a_drifting_rest() {
 fn the_awake_step_is_learned_and_rides_the_torque_off_drift() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 0;
         t.config.limits.openloop_zero_brake = true;
@@ -3243,14 +3268,14 @@ fn the_awake_step_is_learned_and_rides_the_torque_off_drift() {
     // its own supply current lifts the zero 10 counts
     ticks(&mut k, &sh, rest(BIAS), 1000);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     periods(&mut k, &sh, rest(BIAS + 10), BIAS_SETTLE_PERIODS);
     assert!(matches!(last_cmd(&k), MotorCmd::Brake));
     assert_eq!(published_bias(&sh), BIAS + 10);
     // torque off past the stale window, then the board warms: the bias
     // keeps the step over the rest
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     slow_periods(&mut k, &sh, rest(BIAS), bias::STALE_PERIODS as u32);
     assert_eq!(published_bias(&sh), BIAS + 10);
     periods(&mut k, &sh, rest(BIAS - 200), BIAS_SETTLE_PERIODS);
@@ -3260,7 +3285,7 @@ fn the_awake_step_is_learned_and_rides_the_torque_off_drift() {
     // already in use, so nothing moves
     write_config(&sh, |t| t.config.limits.openloop_zero_brake = false);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     for _ in 0..BIAS_SETTLE_PERIODS * DECIM_MED as u32 {
         k.on_scan(rest(BIAS - 190), &sh);
         assert_eq!(published_bias(&sh), BIAS - 190);
@@ -3272,7 +3297,7 @@ fn the_awake_step_is_learned_and_rides_the_torque_off_drift() {
 fn a_draining_current_is_never_learned_as_zero() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = i16::MAX;
@@ -3312,7 +3337,7 @@ fn a_draining_current_is_never_learned_as_zero() {
         periods(&mut k, &sh, rest(rest_counts), BIAS_SETTLE_PERIODS);
         assert_eq!(published_bias(&sh), rest_counts);
         periods(&mut k, &sh, rest(BIAS), BIAS_SETTLE_PERIODS);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.torque_enable = true;
             t.control.lifecycle.goal_duty = i16::MAX;
         });
@@ -3331,7 +3356,7 @@ fn the_zero_takes_one_sample_a_period_at_publish() {
     for (torque, zero) in [(false, bias::Zero::Asleep), (true, bias::Zero::Awake)] {
         let sh = Shared::new();
         seed(&sh);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.torque_enable = torque;
             t.control.lifecycle.mode = Mode::OpenLoop;
             t.control.lifecycle.goal_duty = 8000;
@@ -3383,7 +3408,7 @@ fn the_zero_takes_one_sample_a_period_at_publish() {
 fn an_unfed_zero_is_stale_after_stale_periods_of_slow() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 0;
@@ -3396,7 +3421,7 @@ fn an_unfed_zero_is_stale_after_stale_periods_of_slow() {
     assert!(matches!(last_cmd(&k), MotorCmd::Brake));
     assert_eq!(k.phase, phase::CONTROL);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     // one tick of `f`; whether it ran the SLOW block's finish
     let step = |k: &mut Kernel<FakeIo>, f: SensorFrame| {
         let before = k.probe_tags();
@@ -3428,7 +3453,7 @@ fn an_unfed_zero_is_stale_after_stale_periods_of_slow() {
 fn settle_gain_lifts_a_short_window_and_leaves_the_raw_sample() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.calib.timing.i_window_min_ticks = 64;
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
@@ -3459,7 +3484,8 @@ fn settle_gain_lifts_a_short_window_and_leaves_the_raw_sample() {
     assert_eq!(t.i_tick_counts, 304);
     assert_eq!(t.current_raw, BIAS + 300);
     // past the table the gain is unity
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 8000);
     settle(&mut k, &sh, f);
     k.on_scan(f, &sh);
     assert_eq!(tick_block(&sh).i_tick_counts, 300);
@@ -3470,7 +3496,7 @@ fn settle_gain_lifts_a_short_window_and_leaves_the_raw_sample() {
 /// OpenLoop at 8000, a duty whose windows the 100-tick floors read.
 fn drive_setup(sh: &Shared) {
     seed(sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         // drive_ticks(8000) = 293 >= the 100-tick floors; the slew there
@@ -3517,7 +3543,8 @@ fn stream_rows_hold_the_last_valid_window_while_the_drive_pushes() {
     // invalid two ticks later (the CONTROL tick's write still drives the
     // last valid command, and the tick after measures its period) while
     // the drive still pushes
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 1000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 1000);
     for _ in 0..16 {
         k.on_scan(frame(2000, BIAS + 300), &sh);
     }
@@ -3539,7 +3566,7 @@ fn stream_current_reads_zero_once_nothing_drives() {
     // command drove (the CONTROL tick's write still drives it), the 14
     // after read no current; vdiff keeps its hold
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..16 {
         k.on_scan(frame(2000, BIAS + 200), &sh);
     }
@@ -3571,7 +3598,9 @@ fn bemf_boxcar_lands_on_the_closed_form_after_20_ticks() {
     let v_sum = (bemf::BOXCAR_TICKS as i64 * ticks * 2960 * TIMING.recip_arr_q24 as i64) >> 24;
     let r_sum = (8192i64 * bemf::BOXCAR_TICKS as i64 * 100) >> 12;
     let expect = ((v_sum - r_sum) * 16) / bemf::BOXCAR_TICKS as i64;
-    let got = sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps) as i64;
+    let got = sh
+        .table
+        .with_table(|t| t.telemetry.estimates.omega_bemf_cps) as i64;
     assert!((got - expect).abs() <= 1, "got {got} expect {expect}");
     assert_eq!(got, 8363, "pin");
     // torque off lands at the next CONTROL phase, which still measures the
@@ -3580,16 +3609,21 @@ fn bemf_boxcar_lands_on_the_closed_form_after_20_ticks() {
     // between is the clean one closed ahead of the edge, and the next
     // period's PUBLISH drops to 0
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     for _ in 0..2 * DECIM_MED - 1 {
         k.on_scan(frame(2000, BIAS + 100), &sh);
     }
     assert_eq!(
-        sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps),
+        sh.table
+            .with_table(|t| t.telemetry.estimates.omega_bemf_cps),
         8363
     );
     k.on_scan(frame(2000, BIAS + 100), &sh);
-    assert_eq!(sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps), 0);
+    assert_eq!(
+        sh.table
+            .with_table(|t| t.telemetry.estimates.omega_bemf_cps),
+        0
+    );
 }
 
 /// The back-EMF floor gates the observer alone: a 293-tick window under a
@@ -3618,7 +3652,8 @@ fn bemf_floor_voids_the_observer_and_keeps_the_differential() {
         }
         run_to(&mut k, &sh, frame(2000, BIAS + 100), phase::PUBLISH + 1);
         assert_eq!(
-            sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps),
+            sh.table
+                .with_table(|t| t.telemetry.estimates.omega_bemf_cps),
             want,
             "floor {floor}"
         );
@@ -3686,7 +3721,7 @@ fn the_observer_reads_the_boxcar_speed_closed_two_ticks_ahead() {
     const BEMF_FLOOR: u16 = 160;
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.config.pos_soft.pos_max_soft_counts = 1_000_000;
@@ -3712,20 +3747,20 @@ fn the_observer_reads_the_boxcar_speed_closed_two_ticks_ahead() {
         match tick {
             0 => sh
                 .table
-                .with_mut(|t| t.control.lifecycle.goal_velocity = 2500),
+                .with_table_mut(|t| t.control.lifecycle.goal_velocity = 2500),
             3000 => sh
                 .table
-                .with_mut(|t| t.control.lifecycle.goal_velocity = -2500),
+                .with_table_mut(|t| t.control.lifecycle.goal_velocity = -2500),
             4003 => write_config(&sh, |t| {
                 t.calib.motor.r_q12 = 7000;
                 t.calib.motor.recip_ke_q610 = 15 << 10;
             }),
             6000 => sh
                 .table
-                .with_mut(|t| t.control.lifecycle.goal_velocity = 200),
+                .with_table_mut(|t| t.control.lifecycle.goal_velocity = 200),
             8000 => {
                 sh.table
-                    .with_mut(|t| t.control.lifecycle.torque_enable = false);
+                    .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
                 // the edge lands on this tick's CONTROL and clears the blend
                 late.blend.reset();
                 now.blend.reset();
@@ -3760,9 +3795,11 @@ fn the_observer_reads_the_boxcar_speed_closed_two_ticks_ahead() {
         }
         if next == phase::PUBLISH {
             let boxcar = bemf::omega_cps_i16(late.boxcar.unwrap_or(0));
-            let published = sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps);
+            let published = sh
+                .table
+                .with_table(|t| t.telemetry.estimates.omega_bemf_cps);
             assert_eq!(published, boxcar, "tick {tick}");
-            let src = sh.table.with(|t| t.telemetry.estimates.omega_hat_src);
+            let src = sh.table.with_table(|t| t.telemetry.estimates.omega_hat_src);
             assert_eq!(src, late.boxcar.is_some() as u8, "tick {tick}");
         }
     }
@@ -3940,7 +3977,8 @@ fn a_half_that_holds_a_drive_flip_is_void() {
     let mut reversed = false;
     for tick in 0..700u32 {
         if tick == 300 {
-            sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -8000);
+            sh.table
+                .with_table_mut(|t| t.control.lifecycle.goal_duty = -8000);
         }
         let ran = plant_tick(&mut k, &sh, &mut plant);
         let row = bemf_row(&sh, 0);
@@ -4005,7 +4043,10 @@ fn a_half_that_holds_a_drive_flip_is_void() {
 /// half the drive resumes in holds a zero row, so it is void already.
 #[test]
 fn a_zero_duty_has_no_sign_to_flip() {
-    let goal = |sh: &Shared, duty: i16| sh.table.with_mut(|t| t.control.lifecycle.goal_duty = duty);
+    let goal = |sh: &Shared, duty: i16| {
+        sh.table
+            .with_table_mut(|t| t.control.lifecycle.goal_duty = duty)
+    };
     for first in [8000i16, -8000] {
         let sh = Shared::new();
         drive_setup(&sh);
@@ -4080,7 +4121,7 @@ fn the_loops_speed_is_the_observers_plus_the_boxcars_fast_part() {
     let mut k = kernel();
     let f = frame(2000, BIAS + 100);
     let published = |sh: &Shared| {
-        sh.table.with(|t| {
+        sh.table.with_table(|t| {
             (
                 t.telemetry.estimates.omega_hat_q16,
                 t.telemetry.estimates.omega_hat_src,
@@ -4131,7 +4172,7 @@ fn the_loops_speed_is_the_observers_plus_the_boxcars_fast_part() {
 
     // torque off lands on the next CONTROL
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     run_to(&mut k, &sh, f, phase::CONTROL);
     k.on_scan(f, &sh);
     let cleared = |k: &Kernel<FakeIo>| {
@@ -4150,7 +4191,7 @@ fn the_loops_speed_is_the_observers_plus_the_boxcars_fast_part() {
         "the boxcar closed ahead of the edge fed once"
     );
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
     run_to(&mut k, &sh, f, phase::CONTROL);
     k.on_scan(f, &sh);
     assert_eq!(cleared(&k), (0, 0), "the enable edge");
@@ -4169,7 +4210,7 @@ fn the_loops_speed_is_the_observers_plus_the_boxcars_fast_part() {
 fn a_park_keeps_the_standing_part_and_empties_the_lead() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 3000;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -4214,7 +4255,7 @@ fn the_standing_part_turns_at_the_observer_behind_a_flip() {
     const SHORT: u16 = 20;
     let sh = Shared::new();
     drive_setup(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         // under the continuous rating on this plant, so the press stays out
         t.control.lifecycle.goal_duty = 5000;
         // no model: the observer reads the still pot at rest, where the
@@ -4236,7 +4277,10 @@ fn the_standing_part_turns_at_the_observer_behind_a_flip() {
         k.on_scan(f, &sh);
         ran
     };
-    let boxcar = |sh: &Shared| sh.table.with(|t| t.telemetry.estimates.omega_bemf_cps) as i32;
+    let boxcar = |sh: &Shared| {
+        sh.table
+            .with_table(|t| t.telemetry.estimates.omega_bemf_cps) as i32
+    };
     for _ in 0..STANDING_FORM_TICKS {
         tick(&mut k);
     }
@@ -4246,7 +4290,8 @@ fn the_standing_part_turns_at_the_observer_behind_a_flip() {
     assert!((formed - (over << 16)).abs() < 16 << 16, "{formed}");
     assert!(lead(&k).abs() < 16 << 16, "a lead of {}", lead(&k));
 
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -5000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = -5000);
     let (mut flips, mut worst, mut fed) = (0u32, 0i32, 0u32);
     let mut before = None;
     for n in 0..4000u32 {
@@ -4280,7 +4325,7 @@ fn the_standing_part_turns_at_the_observer_behind_a_flip() {
 fn ke_feedforward_rides_the_profile_never_an_estimate() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         // current loop inert, no gain and no resistance to command the
         // reference through under the floor: the duty IS the Ke feedforward
         t.config.loop_current.i_kp_q88 = 0;
@@ -4306,7 +4351,7 @@ fn ke_feedforward_rides_the_profile_never_an_estimate() {
     assert!((expect as i32 - 1092).abs() <= 1, "duty={expect}");
     // Current mode: no profile, no feed - even with the shaft spinning
     // (the pot observer would read ~2000 c/s here)
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 0;
     });
@@ -4440,7 +4485,7 @@ fn run_plant(k: &mut Kernel<FakeIo>, sh: &Shared, plant: &mut Plant, ticks: u32)
 fn the_seeds_motor_model_is_the_plants() {
     let sh = Shared::new();
     seed(&sh);
-    let m = sh.table.with(|t| t.calib.motor);
+    let m = sh.table.with_table(|t| t.calib.motor);
     let r = m.r_q12 as f64 / 4096.0;
     let ke = m.ke_vpc_q412 as f64 / 4096.0;
     let recip = m.recip_ke_q610 as f64 / 1024.0;
@@ -4500,7 +4545,7 @@ fn the_seeds_motor_model_is_the_plants() {
 fn position_step_settles_without_limit_cycle() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 3000;
         // the plant/gain pair is qualitative; keep the tracking screen out
@@ -4546,7 +4591,7 @@ const PLANT_LOAD_CPS: i32 = -3 * PLANT_COULOMB_CPS as i32;
 /// the return is slow, the observer's speed reading on a still shaft
 /// whose current ramps.
 fn loaded_hold(sh: &Shared, load_cps: i32) -> (Kernel<FakeIo>, Plant) {
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 2000;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -4570,7 +4615,7 @@ fn stuck_loaded_hold(sh: &Shared) -> (Kernel<FakeIo>, Plant) {
         t.config.limits.yield_current_counts = t.config.limits.current_limit_counts;
     });
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_position = plant.pos());
+        .with_table_mut(|t| t.control.lifecycle.goal_position = plant.pos());
     run_plant(&mut k, sh, &mut plant, 10_000);
     (k, plant)
 }
@@ -4586,11 +4631,11 @@ fn a_loaded_hold_keeps_its_current_inside_the_band() {
     let (mut k, mut plant) = stuck_loaded_hold(&sh);
     let db = sh
         .table
-        .with(|t| t.config.loop_position.pos_deadband_counts) as i32;
+        .with_table(|t| t.config.loop_position.pos_deadband_counts) as i32;
     // the load's 3 levels less or plus the friction's 1 hold the shaft,
     // and the loop's ripple rides on them
     let fc = PLANT_FRIC_FC_COUNTS as i32;
-    let goal = sh.table.with(|t| t.control.lifecycle.goal_position);
+    let goal = sh.table.with_table(|t| t.control.lifecycle.goal_position);
     let integ = k.medium.vel.integ_ccq16();
     for n in 0..20_000 {
         let f = plant.step(k.fast.duty_q15);
@@ -4632,10 +4677,10 @@ fn a_stuck_loaded_hold_does_not_wind_its_current_up() {
     // half the band off the shaft
     let db = sh
         .table
-        .with(|t| t.config.loop_position.pos_deadband_counts) as i32;
+        .with_table(|t| t.config.loop_position.pos_deadband_counts) as i32;
     let goal = plant.pos() + if plant.pos() > 2000 { -db / 2 } else { db / 2 };
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_position = goal);
+        .with_table_mut(|t| t.control.lifecycle.goal_position = goal);
     run_plant(&mut k, &sh, &mut plant, 10_000);
     let pos = plant.pos();
     assert!((pos - goal).abs() <= db, "precondition: still at {pos}");
@@ -4674,9 +4719,9 @@ fn a_held_shaft_out_of_the_zone_integrates_again() {
     let held = k.medium.vel.integ_ccq16();
     let db = sh
         .table
-        .with(|t| t.config.loop_position.pos_deadband_counts) as i32;
+        .with_table(|t| t.config.loop_position.pos_deadband_counts) as i32;
     // past the band on the load's side, inside the zone: still held
-    let goal = sh.table.with(|t| t.control.lifecycle.goal_position);
+    let goal = sh.table.with_table(|t| t.control.lifecycle.goal_position);
     plant.theta_q16 = ((goal - db - db / 2) as i64) << 16;
     for n in 0..2_000 {
         run_plant(&mut k, &sh, &mut plant, 1);
@@ -4723,8 +4768,8 @@ fn a_held_shaft_that_loses_its_load_inside_the_zone_parks_there() {
     let (mut k, mut plant) = stuck_loaded_hold(&sh);
     let db = sh
         .table
-        .with(|t| t.config.loop_position.pos_deadband_counts) as i32;
-    let goal = sh.table.with(|t| t.control.lifecycle.goal_position);
+        .with_table(|t| t.config.loop_position.pos_deadband_counts) as i32;
+    let goal = sh.table.with_table(|t| t.control.lifecycle.goal_position);
     let pos = goal - db - db / 2;
     plant.theta_q16 = (pos as i64) << 16;
     run_plant(&mut k, &sh, &mut plant, 2_000);
@@ -4758,10 +4803,10 @@ fn a_held_shaft_that_loses_its_load_inside_the_band_parks_at_once() {
     let (mut k, mut plant) = stuck_loaded_hold(&sh);
     let db = sh
         .table
-        .with(|t| t.config.loop_position.pos_deadband_counts) as i32;
+        .with_table(|t| t.config.loop_position.pos_deadband_counts) as i32;
     let pos = plant.pos();
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_position = pos + db / 2);
+        .with_table_mut(|t| t.control.lifecycle.goal_position = pos + db / 2);
     // the new goal's profile restarts the dwell
     for _ in 0..1_000 {
         run_plant(&mut k, &sh, &mut plant, 1);
@@ -4812,7 +4857,7 @@ fn a_load_inside_the_friction_level_parks() {
 fn velocity_mode_tracks_a_ramp() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         // plenty of travel so the pot never rails
@@ -4822,7 +4867,7 @@ fn velocity_mode_tracks_a_ramp() {
     let mut plant = Plant::new(100);
     for seg in 1..=4i32 {
         sh.table
-            .with_mut(|t| t.control.lifecycle.goal_velocity = 500 * seg);
+            .with_table_mut(|t| t.control.lifecycle.goal_velocity = 500 * seg);
         run_plant(&mut k, &sh, &mut plant, 4000); // 200 ms per segment
     }
     assert_eq!(k.faults.mask(), 0);
@@ -4839,7 +4884,7 @@ fn velocity_mode_tracks_a_ramp() {
 fn hard_wall_stall_yields() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 3500;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -4860,7 +4905,8 @@ fn hard_wall_stall_yields() {
             saw_full = true;
         }
         let mut lim = 0u16;
-        sh.table.with(|t| lim = t.telemetry.estimates.i_lim_counts);
+        sh.table
+            .with_table(|t| lim = t.telemetry.estimates.i_lim_counts);
         if lim == 300 {
             saw_fold = true;
         }
@@ -4878,7 +4924,7 @@ fn hard_wall_stall_yields() {
 fn a_wall_held_under_yield_never_latches_position_error() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 3500;
     });
@@ -4898,7 +4944,7 @@ fn a_wall_held_under_yield_never_latches_position_error() {
 fn hard_wall_stall_faults() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 3500;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -4911,14 +4957,14 @@ fn hard_wall_stall_faults() {
     assert_eq!(k.faults.mask(), faults::BIT_STALL);
     assert!(matches!(last_cmd(&k), MotorCmd::Disabled));
     sh.table
-        .with(|t| assert_eq!(t.telemetry.state.fault_code, faults::CODE_STALL));
+        .with_table(|t| assert_eq!(t.telemetry.state.fault_code, faults::CODE_STALL));
 }
 
 #[test]
 fn hold_parks_releases_and_reparks() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 2000;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -4934,7 +4980,7 @@ fn hold_parks_releases_and_reparks() {
     // commanded move must run without a single park, then it re-parks once
     // the profile lands inside the deadband
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_position = 2100);
+        .with_table_mut(|t| t.control.lifecycle.goal_position = 2100);
     let mut saw_move = false;
     let mut reparked = false;
     let mut moving = false;
@@ -4981,7 +5027,7 @@ fn hold_parks_releases_and_reparks() {
 fn hold_stays_parked_under_pot_noise() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 2000;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -5018,7 +5064,7 @@ fn hold_stays_parked_under_pot_noise() {
 /// the profile has landed, judged before the settle dwell can widen the
 /// gate.
 fn parks(sh: &Shared, raw: u16, goal: i32) -> bool {
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = goal;
         t.config.loop_position.pos_deadband_counts = 12;
@@ -5047,14 +5093,14 @@ fn hold_band_is_judged_in_raw_counts() {
     // the count: this rig's shaft never moves, and with a current gain the
     // observer sits a fraction of a count off it while the loop pushes
     // (under the window floor it is told the reference)
-    sh.table.with_mut(|t| t.calib.motor.b_i_q313 = 0);
+    sh.table.with_table_mut(|t| t.calib.motor.b_i_q313 = 0);
     let mut k = [0i16; pos_lut::POINTS];
     for (n, c) in k.iter_mut().enumerate().take(141).skip(100) {
         *c = 10 * (n as i16 - 100);
     }
     sh.with_pos_lut_mut(|a| *a = k);
     sh.table
-        .with_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::LIVE);
+        .with_table_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::LIVE);
     assert_eq!(sh.pos_lut_q4(1924), 34024);
     assert!(parks(&sh, 1924, 2146));
     assert!(!parks(&sh, 1924, 2147));
@@ -5062,7 +5108,7 @@ fn hold_band_is_judged_in_raw_counts() {
     assert!(!parks(&sh, 1924, 2106));
     // the identity: the band is the deadband
     sh.table
-        .with_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::IDENTITY);
+        .with_table_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::IDENTITY);
     assert!(parks(&sh, 1924, 1936));
     assert!(!parks(&sh, 1924, 1937));
     assert!(parks(&sh, 1924, 1912));
@@ -5079,7 +5125,8 @@ fn ramp_lut() -> [i16; pos_lut::POINTS] {
 }
 
 fn write_wide_map(sh: &Shared, map: [u8; adc::ADC_WIDE_SLOTS]) {
-    sh.table.with_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
+    sh.table
+        .with_table_mut(|t| t.calib.adc.adc_wide_mid_q4 = map);
 }
 
 /// The all-zero map is the reading without one, on the identity and on a
@@ -5256,11 +5303,11 @@ fn zero_table_commit_reads_the_pot_as_a_boot_does() {
     }
     write_wide_map(&sh, map);
     sh.table
-        .with_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::LIVE);
+        .with_table_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::LIVE);
     assert!(phases::Control::read(&sh).lut_live);
 
     for page in 0..pos_lut::PAGES as u8 {
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.pos_lut.pos_lut_page = page;
             t.control.pos_lut.pos_lut_cmd = pos_lut::cmd::STORE;
             t.control.pos_lut.pos_lut_points = [0; pos_lut::PAGE_POINTS];
@@ -5268,7 +5315,7 @@ fn zero_table_commit_reads_the_pot_as_a_boot_does() {
         sh.pos_lut_after_commit(POS_LUT_PAGE, 2 + 2 * pos_lut::PAGE_POINTS as u16);
     }
     sh.table
-        .with_mut(|t| t.control.pos_lut.pos_lut_cmd = pos_lut::cmd::COMMIT);
+        .with_table_mut(|t| t.control.pos_lut.pos_lut_cmd = pos_lut::cmd::COMMIT);
     sh.pos_lut_after_commit(POS_LUT_CMD, 1);
     assert!(sh.data_job_service());
 
@@ -5298,7 +5345,7 @@ fn observer_measures_what_pos_q4_reads() {
         *m = 1 + 16 * s as u8;
     }
     write_wide_map(&sh, map);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.fusion.l1_q016 = 1 << 14;
         t.config.fusion.l2_q88 = 1 << 8;
         t.control.pos_lut.pos_lut_state = pos_lut::state::LIVE;
@@ -5310,7 +5357,7 @@ fn observer_measures_what_pos_q4_reads() {
     for live in [true, false] {
         if !live {
             sh.table
-                .with_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::IDENTITY);
+                .with_table_mut(|t| t.control.pos_lut.pos_lut_state = pos_lut::state::IDENTITY);
             for _ in 0..4 * DECIM_MED as u32 {
                 k.on_scan(frame(2000, BIAS), &sh);
             }
@@ -5341,7 +5388,7 @@ const CC_PER_A: f64 = 14_884.0 * 60.0 * 4096.0 / 3_300_000.0;
 /// A booted kernel, torque off, with the observer's gains and the two
 /// current terms written.
 fn pot_current_rig(sh: &Shared, steady: u16, fast: u16) -> Kernel<FakeIo> {
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.fusion.l1_q016 = 1 << 14;
         t.config.fusion.l2_q88 = 1 << 8;
         t.config.fusion.pot_steady_counts_per_a = steady;
@@ -5461,7 +5508,7 @@ fn the_observer_measures_the_corrected_reading() {
 fn the_observer_takes_the_term_the_last_velocity_built() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.fusion.pot_steady_counts_per_a = 330;
         t.config.fusion.pot_fast_counts_per_a = 440;
         t.control.lifecycle.mode = Mode::Current;
@@ -5474,7 +5521,7 @@ fn the_observer_takes_the_term_the_last_velocity_built() {
     for period in 0..400i32 {
         let goal = ((period * 37) % 601 - 300) as i16;
         sh.table
-            .with_mut(|t| t.control.lifecycle.goal_current = goal);
+            .with_table_mut(|t| t.control.lifecycle.goal_current = goal);
         for _ in 0..DECIM_MED {
             let p = k.phase;
             if p == phase::OBSERVER {
@@ -5505,7 +5552,7 @@ fn the_observer_takes_the_term_the_last_velocity_built() {
 fn the_torque_edge_clears_the_current_terms() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.fusion.pot_steady_counts_per_a = 440;
         t.config.fusion.pot_fast_counts_per_a = 440;
         t.control.lifecycle.mode = Mode::Current;
@@ -5518,7 +5565,7 @@ fn the_torque_edge_clears_the_current_terms() {
     assert!(k.medium.i_ref_cc > 0, "{}", k.medium.i_ref_cc);
     assert_ne!(k.medium.pot_current.term_q4(), 0);
     sh.table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
     run_to(&mut k, &sh, f, phase::CONTROL);
     k.on_scan(f, &sh);
     assert_eq!(k.medium.i_ref_cc, 0);
@@ -5551,7 +5598,7 @@ fn wide_drive_reads(map: [u8; adc::ADC_WIDE_SLOTS], f: SensorFrame) -> (i16, i16
     (
         t.i_tick_counts,
         t.vdiff_counts,
-        sh.table.with(|t| t.telemetry.estimates.vbus_counts),
+        sh.table.with_table(|t| t.telemetry.estimates.vbus_counts),
         therm(&sh).3,
     )
 }
@@ -5613,7 +5660,7 @@ fn rest_reads(map: [u8; adc::ADC_WIDE_SLOTS], code: u16, n: u32) -> (u16, u16, i
     let sh = Shared::new();
     seed(&sh);
     seed_estimate(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = false;
         t.telemetry.refs.current_bias_counts = code;
     });
@@ -5633,7 +5680,7 @@ fn rest_reads(map: [u8; adc::ADC_WIDE_SLOTS], code: u16, n: u32) -> (u16, u16, i
     );
     (
         published_bias(&sh),
-        sh.table.with(|t| t.telemetry.estimates.vbus_counts),
+        sh.table.with_table(|t| t.telemetry.estimates.vbus_counts),
         therm(&sh).3,
     )
 }
@@ -5734,7 +5781,7 @@ fn a_written_map_leaves_every_raw_field_alone() {
         seed(&sh);
         seed_estimate(&sh);
         sh.table
-            .with_mut(|t| t.telemetry.refs.current_bias_counts = f.current_trough);
+            .with_table_mut(|t| t.telemetry.refs.current_bias_counts = f.current_trough);
         write_wide_map(&sh, map);
         let mut k = Kernel::with_tel(
             FakeIo {
@@ -5756,7 +5803,7 @@ fn a_written_map_leaves_every_raw_field_alone() {
         (
             t.i_tick_counts,
             t.vdiff_counts,
-            sh.table.with(|t| t.telemetry.estimates.vbus_counts),
+            sh.table.with_table(|t| t.telemetry.estimates.vbus_counts),
             therm(&sh).3,
         )
     });
@@ -5785,7 +5832,7 @@ fn the_trip_compares_the_corrected_current() {
         seed_estimate(&sh);
         write_config(&sh, |t| t.config.limits.oc_trip_counts = TRIP);
         sh.table
-            .with_mut(|t| t.telemetry.refs.current_bias_counts = zero);
+            .with_table_mut(|t| t.telemetry.refs.current_bias_counts = zero);
         write_wide_map(&sh, map);
         let mut k = kernel();
         let mut f = frame(2000, zero + 40);
@@ -5823,7 +5870,7 @@ const SETTLE_SCANS: u32 = phases::loops::position::HOLD_SETTLE_TICKS as u32 * DE
 /// A still pot at 1924 under a goal of 1924 and a 12-count band, scanned
 /// until the loop parks and then `after` more ticks.
 fn parked_for(sh: &Shared, after: u32) -> Kernel<FakeIo> {
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 1924;
         t.config.loop_position.pos_deadband_counts = 12;
@@ -5875,7 +5922,7 @@ fn a_settled_hold_stays_parked_under_noise_past_the_band() {
 /// Torque on under a goal of 1924 and a 12-count band, the pot read by
 /// `pot` on every scan, until the profile has landed.
 fn landed(sh: &Shared, pot: &mut impl FnMut() -> u16) -> Kernel<FakeIo> {
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 1924;
         t.config.loop_position.pos_deadband_counts = 12;
@@ -5961,7 +6008,7 @@ fn a_goal_write_unsettles_the_hold() {
     let mut k = parked_for(&sh, 2 * SETTLE_SCANS);
     // a 6-count move lands with the still pot inside the band: a new park
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_position = 1930);
+        .with_table_mut(|t| t.control.lifecycle.goal_position = 1930);
     let mut n = 0;
     while !(k.medium.life == phases::Life::Parked && k.medium.traj.theta_star_q16() == 1930 << 16) {
         k.on_scan(frame(1924, BIAS), &sh);
@@ -5982,7 +6029,7 @@ fn torque_on_at_rest_on_the_goal_drives_nothing() {
     let sh = Shared::new();
     seed(&sh);
     sh.table
-        .with_mut(|t| t.config.loop_position.pos_deadband_counts = 4);
+        .with_table_mut(|t| t.config.loop_position.pos_deadband_counts = 4);
     let mut k = kernel();
     // a still shaft under +-2 counts of pot noise, half the band
     let mut rng: u32 = 0xdead_beef;
@@ -5992,14 +6039,14 @@ fn torque_on_at_rest_on_the_goal_drives_nothing() {
     };
     for enable in 0..32 {
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
         for _ in 0..2_000 {
             k.on_scan(frame(pot(), BIAS), &sh);
         }
         let goal = sh
             .table
-            .with(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
-        sh.table.with_mut(|t| {
+            .with_table(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.goal_position = goal;
             t.control.lifecycle.torque_enable = true;
         });
@@ -6035,7 +6082,7 @@ fn torque_on_at_rest_ignores_a_stray_edge_sample() {
     let sh = Shared::new();
     seed(&sh);
     sh.table
-        .with_mut(|t| t.config.loop_position.pos_deadband_counts = 4);
+        .with_table_mut(|t| t.config.loop_position.pos_deadband_counts = 4);
     let mut k = kernel();
     let mut rng: u32 = 0xdead_beef;
     let mut pot = move || {
@@ -6044,14 +6091,14 @@ fn torque_on_at_rest_ignores_a_stray_edge_sample() {
     };
     for enable in 0..32 {
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
         for _ in 0..2_000 {
             k.on_scan(frame(pot(), BIAS), &sh);
         }
         let goal = sh
             .table
-            .with(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
-        sh.table.with_mut(|t| {
+            .with_table(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.goal_position = goal;
             t.control.lifecycle.torque_enable = true;
         });
@@ -6094,7 +6141,7 @@ fn torque_on_after_a_hand_move_seeds_at_the_sample() {
     let sh = Shared::new();
     seed(&sh);
     sh.table
-        .with_mut(|t| t.config.limits.stall_response = StallResponse::Fault);
+        .with_table_mut(|t| t.config.limits.stall_response = StallResponse::Fault);
     let mut k = kernel();
     for i in 0..4000u32 {
         let pos = 1000 + ((i / 4) % 2000) as u16;
@@ -6105,8 +6152,8 @@ fn torque_on_after_a_hand_move_seeds_at_the_sample() {
     }
     let goal = sh
         .table
-        .with(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
-    sh.table.with_mut(|t| {
+        .with_table(|t| (t.telemetry.estimates.theta_hat_q16 + (1 << 15)) >> 16);
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.goal_position = goal;
         t.control.lifecycle.torque_enable = true;
     });
@@ -6147,7 +6194,7 @@ fn torque_on_with_the_goal_past_the_band_moves_from_the_sample() {
     for _ in 0..2000 {
         k.on_scan(frame(2000, BIAS), &sh);
     }
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.goal_position = 2100;
         t.control.lifecycle.torque_enable = true;
     });
@@ -6175,7 +6222,7 @@ fn torque_on_with_the_goal_past_the_band_moves_from_the_sample() {
 fn hold_freezes_and_drains_the_velocity_loop() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 2000;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -6202,7 +6249,9 @@ fn hold_freezes_and_drains_the_velocity_loop() {
     for _ in 0..2000 {
         run_plant(&mut k, &sh, &mut plant, 1);
         if k.phase == phase::VELOCITY + 1 && k.medium.life != phases::Life::Parked {
-            let (lv, motor) = sh.table.with(|t| (t.config.loop_velocity, t.calib.motor));
+            let (lv, motor) = sh
+                .table
+                .with_table(|t| (t.config.loop_velocity, t.calib.motor));
             let fresh = VelocityLoop::new().step(
                 k.medium.omega_ref_q16,
                 k.medium.omega_hat,
@@ -6225,7 +6274,7 @@ fn hold_freezes_and_drains_the_velocity_loop() {
 fn current_mode_endstop_unwinds_duty_to_zero() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         unfolded(t);
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Current;
@@ -6262,7 +6311,7 @@ fn current_mode_endstop_unwinds_duty_to_zero() {
 fn velocity_mode_brakes_at_the_soft_wall() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 2000;
@@ -6298,7 +6347,7 @@ fn velocity_mode_brakes_at_the_soft_wall() {
     );
     // the door back out stays open
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_velocity = -500);
+        .with_table_mut(|t| t.control.lifecycle.goal_velocity = -500);
     run_plant(&mut k, &sh, &mut plant, 20_000);
     assert!(
         plant.pos() < 2900,
@@ -6311,7 +6360,7 @@ fn velocity_mode_brakes_at_the_soft_wall() {
 fn openloop_endstop_zeroes_outbound_duty() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -6331,7 +6380,8 @@ fn openloop_endstop_zeroes_outbound_duty() {
     );
     assert_eq!(k.fast.duty_q15, 0, "outbound duty still firing at the wall");
     // retreat duty applies untouched and drives back off the wall
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = -8000);
     run_plant(&mut k, &sh, &mut plant, 2_000);
     assert_eq!(k.fast.duty_q15, -8000, "retreat from the wall blocked");
     // mirrored at the min wall, crossed in free flight like the top one
@@ -6346,7 +6396,8 @@ fn openloop_endstop_zeroes_outbound_duty() {
         k.fast.duty_q15, 0,
         "outbound duty still firing at the min wall"
     );
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = 8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = 8000);
     run_plant(&mut k, &sh, &mut plant, 5_000);
     assert_eq!(k.fast.duty_q15, 8000, "retreat from the min wall blocked");
     assert!(plant.pos() > 600, "never drove off the min wall");
@@ -6360,7 +6411,7 @@ fn openloop_endstop_zeroes_outbound_duty() {
 fn openloop_held_at_the_soft_wall_never_stalls() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -6390,7 +6441,7 @@ const STOP_HI: i32 = 3000;
 /// place of the soft limits.
 fn seed_soft_off(sh: &Shared) {
     seed(sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.pos_phys.pos_min_phys_counts = STOP_LO;
         t.config.pos_phys.pos_max_phys_counts = STOP_HI;
         t.config.pos_soft.pos_min_soft_counts = 0;
@@ -6402,7 +6453,7 @@ fn seed_soft_off(sh: &Shared) {
 /// phase as `permit_rig`.
 fn soft_off_rest(sh: &Shared, pos: u16) -> Kernel<FakeIo> {
     seed_soft_off(sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.torque_enable = true;
     });
@@ -6430,7 +6481,9 @@ fn off_soft_limits_wall_at_the_physical_stops() {
         "the take puts the stops in place of the soft limits"
     );
     assert_eq!(
-        sh.table.with(|t| t.config.pos_soft.pos_min_soft_counts | t.config.pos_soft.pos_max_soft_counts),
+        sh.table.with_table(
+            |t| t.config.pos_soft.pos_min_soft_counts | t.config.pos_soft.pos_max_soft_counts
+        ),
         0,
         "the table keeps the host's 0 / 0"
     );
@@ -6487,7 +6540,7 @@ fn off_soft_limits_clamp_goals_to_the_physical_stops() {
     for (goal, stop) in [(3900, STOP_HI), (-100, STOP_LO)] {
         let sh = Shared::new();
         seed_soft_off(&sh);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.torque_enable = true;
             t.control.lifecycle.goal_position = goal;
             t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -6514,7 +6567,7 @@ fn off_soft_limits_clamp_goals_to_the_physical_stops() {
 fn openloop_pinned_mid_travel_still_stalls() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 30000;
@@ -6527,14 +6580,14 @@ fn openloop_pinned_mid_travel_still_stalls() {
     run_plant(&mut k, &sh, &mut plant, 20_000);
     assert_eq!(k.faults.mask(), faults::BIT_STALL);
     sh.table
-        .with(|t| assert_eq!(t.telemetry.state.fault_code, faults::CODE_STALL));
+        .with_table(|t| assert_eq!(t.telemetry.state.fault_code, faults::CODE_STALL));
 }
 
 #[test]
 fn position_step_survives_tick_deletion() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = 3000;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
@@ -6574,7 +6627,7 @@ fn position_step_survives_tick_deletion() {
 
 /// The table's tick block as the last tick left it.
 fn tick_block(sh: &Shared) -> TelemetryTick {
-    sh.table.with(|t| t.telemetry.tick)
+    sh.table.with_table(|t| t.telemetry.tick)
 }
 
 /// The tick block as each row's first chunk sees it: read at `on_publish`.
@@ -6593,7 +6646,7 @@ impl RecTel {
 impl TelStream for RecTel {
     fn on_publish(&mut self, _: impl FnOnce() -> bool) {
         // SAFETY: the test's `Shared` outlives the kernel that owns this.
-        let t = unsafe { (*self.table).with(|t| t.telemetry.tick) };
+        let t = unsafe { (*self.table).with_table(|t| t.telemetry.tick) };
         let _ = self.rows.push(t);
     }
 }
@@ -6752,13 +6805,13 @@ fn the_probe_books_from_carried_tags_as_from_tags_around_the_body() {
     let ticks = BASE_FAST_TICKS + 2000;
     for t in 0..ticks {
         match t {
-            1000 => sh.table.with_mut(|c| {
+            1000 => sh.table.with_table_mut(|c| {
                 c.control.lifecycle.mode = Mode::Velocity;
                 c.control.lifecycle.goal_velocity = 1000;
             }),
             1500 => sh
                 .table
-                .with_mut(|c| c.control.lifecycle.mode = Mode::OpenLoop),
+                .with_table_mut(|c| c.control.lifecycle.mode = Mode::OpenLoop),
             _ if t == ticks / 2 => write_config(&sh, |_| {}),
             _ => {}
         }
@@ -6809,7 +6862,7 @@ fn the_probe_books_from_carried_tags_as_from_tags_around_the_body() {
 fn tick_block_is_whole_when_the_row_is_taken() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -6826,7 +6879,7 @@ fn tick_block_is_whole_when_the_row_is_taken() {
     for n in 0..2 * DECIM_MED as u32 {
         k.tel.rows.clear();
         sh.table
-            .with_mut(|t| t.telemetry.tick.sample_tick = 0x1_0000 + n);
+            .with_table_mut(|t| t.telemetry.tick.sample_tick = 0x1_0000 + n);
         let f = frame(2100 + n as u16, BIAS + 40);
         k.on_scan(f, &sh);
         let row = k.tel.rows[0];
@@ -6854,7 +6907,7 @@ fn tick_block_carries_the_measured_window() {
     k.on_scan(frame(2000, BIAS), &sh);
     let t = tick_block(&sh);
     assert_eq!((t.duty_ticks, t.i_tick_counts, t.tick_flags), (0, 0, 0));
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::OpenLoop;
         t.control.lifecycle.goal_duty = 8000;
@@ -6867,7 +6920,8 @@ fn tick_block_carries_the_measured_window() {
     assert_eq!(t.duty_ticks, window::duty_counts(8000, ARR));
     assert_eq!(t.i_tick_counts, 40);
     // reverse rides negative, as the host's goal quantization has it
-    sh.table.with_mut(|t| t.control.lifecycle.goal_duty = -8000);
+    sh.table
+        .with_table_mut(|t| t.control.lifecycle.goal_duty = -8000);
     settle(&mut k, &sh, frame(2100, BIAS + 40));
     for _ in 0..20 {
         k.on_scan(frame(2100, BIAS + 40), &sh);
@@ -6890,14 +6944,14 @@ fn first_tick_takes_the_configuration_without_a_write() {
     let sh = Shared::new();
     seed(&sh);
     sh.table
-        .with_mut(|t| t.config.loop_current.duty_max_q15 = 5000);
+        .with_table_mut(|t| t.config.loop_current.duty_max_q15 = 5000);
     let mut k = kernel();
     assert_eq!(sh.config_seq(), k.config_seq, "nothing moved the count");
     k.on_scan(frame(2000, BIAS), &sh);
     assert_eq!(ol_max(&k), 5000);
     assert_eq!(k.cfg.limits.stall_time_ticks, 1000, "50 ms");
     assert_eq!(
-        sh.table.with(|t| t.telemetry.refs.window_floor_q15),
+        sh.table.with_table(|t| t.telemetry.refs.window_floor_q15),
         k.cfg.ol_floor_q15
     );
 }
@@ -6928,7 +6982,7 @@ fn a_take_keeps_the_floors_of_the_first_tick() {
         (c.ol_floor_q15, c.v_floor_ticks, c.v_floor_q15)
     };
     let published = || {
-        sh.table.with(|t| {
+        sh.table.with_table(|t| {
             (
                 t.telemetry.refs.window_floor_q15,
                 t.telemetry.refs.window_v_floor_q15,
@@ -6953,7 +7007,7 @@ fn unset_rating_and_goal_follow_a_committed_cap_change() {
     use crate::regions::config::addr::limits::CURRENT_LIMIT_COUNTS;
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.limits.yield_current_counts = 0;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_current = 0;
@@ -6964,8 +7018,15 @@ fn unset_rating_and_goal_follow_a_committed_cap_change() {
         for _ in 0..2 * DECIM_MED as u32 * DECIM_SLOW as u32 {
             k.on_scan(frame(2000, BIAS), &sh);
         }
-        assert_eq!(sh.table.with(|t| t.config.limits.yield_current_counts), 0);
-        assert_eq!(sh.table.with(|t| t.telemetry.estimates.i_lim_counts), cap);
+        assert_eq!(
+            sh.table
+                .with_table(|t| t.config.limits.yield_current_counts),
+            0
+        );
+        assert_eq!(
+            sh.table.with_table(|t| t.telemetry.estimates.i_lim_counts),
+            cap
+        );
         assert_eq!(limit_flags(&sh), 0);
     }
 }
@@ -6979,7 +7040,10 @@ fn dispatched_config_write_lands_at_the_take() {
     k.on_scan(frame(2000, BIAS), &sh);
     assert_eq!(ol_max(&k), 32767);
     crate::services::bus::tests::write_committed(&sh, DUTY_MAX_Q15, &5000u16.to_le_bytes());
-    assert_eq!(sh.table.with(|t| t.config.loop_current.duty_max_q15), 5000);
+    assert_eq!(
+        sh.table.with_table(|t| t.config.loop_current.duty_max_q15),
+        5000
+    );
     while k.phase != phase::SPARE_A {
         k.on_scan(frame(2000, BIAS), &sh);
         assert_eq!(ol_max(&k), 32767, "before the take");
@@ -7034,7 +7098,7 @@ fn unset_limits_never_reach_a_closed_tick() {
         for cap in [true, false] {
             let sh = Shared::new();
             seed(&sh);
-            sh.table.with_mut(|t| {
+            sh.table.with_table_mut(|t| {
                 let l = &mut t.control.lifecycle;
                 l.mode = mode;
                 l.goal_current = 150;
@@ -7099,7 +7163,7 @@ fn unset_limits_never_reach_a_closed_tick() {
                 );
             }
             assert_eq!(k.faults.code(), faults::CODE_CONFIG, "{case:?}");
-            let flags = sh.table.with(|t| t.telemetry.state.limit_flags);
+            let flags = sh.table.with_table(|t| t.telemetry.state.limit_flags);
             assert_ne!(flags & limits::flag::UNSET, 0, "{case:?}");
         }
     }
@@ -7139,7 +7203,7 @@ fn unmoved_count_keeps_the_configuration() {
     k.on_scan(frame(2000, BIAS), &sh);
     // a table edit no commit announced never reaches the kernel
     sh.table
-        .with_mut(|t| t.config.loop_current.duty_max_q15 = 5000);
+        .with_table_mut(|t| t.config.loop_current.duty_max_q15 = 5000);
     for _ in 0..4 * DECIM_MED {
         k.on_scan(frame(2000, BIAS), &sh);
     }
@@ -7161,7 +7225,7 @@ fn a_write_after_the_take_takes_again() {
     // SPARE_A copies the span again
     write_config(&sh, |t| t.config.limits.stall_time_ticks = ms_ticks(20));
     sh.table
-        .with_mut(|t| t.config.loop_current.duty_max_q15 = 5000);
+        .with_table_mut(|t| t.config.loop_current.duty_max_q15 = 5000);
     assert_ne!(k.config_seq, sh.config_seq());
     for _ in 0..DECIM_MED {
         k.on_scan(f, &sh);
@@ -7184,7 +7248,7 @@ const SPAN_BYTES: usize = (SPAN_END - SPAN_START) as usize;
 /// still valid for its field.
 fn next_set(sh: &Shared) -> [u32; SPAN_BYTES / 4] {
     let mut words = [0u32; SPAN_BYTES / 4];
-    sh.table.with(|t| {
+    sh.table.with_table(|t| {
         // SAFETY: the table is repr(C) bytes, the span word-aligned.
         let p = (t as *const ControlTable).cast::<u32>();
         for (i, w) in words.iter_mut().enumerate() {
@@ -7205,7 +7269,7 @@ fn next_set(sh: &Shared) -> [u32; SPAN_BYTES / 4] {
 
 fn store_word(sh: &Shared, i: usize, w: u32) {
     // SAFETY: as `next_set`; the word holds valid values for its fields.
-    sh.table.with_mut(|t| unsafe {
+    sh.table.with_table_mut(|t| unsafe {
         (t as *mut ControlTable)
             .cast::<u32>()
             .add(SPAN_START as usize / 4 + i)
@@ -7219,6 +7283,7 @@ fn store_word(sh: &Shared, i: usize, w: u32) {
 /// the first SPARE_A after the commit ends.
 #[test]
 fn kernel_never_reads_a_set_under_commit() {
+    assert_eq!(SPAN_END, 0x1E4);
     let f = frame(2000, BIAS);
     for stores in 0..=SPAN_BYTES / 4 {
         let sh = Shared::new();
@@ -7359,7 +7424,7 @@ fn plant_to_control(k: &mut Kernel<FakeIo>, sh: &Shared, plant: &mut Plant) {
 fn a_velocity_loop_entered_from_current_mode_carries_no_earlier_charge() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 1000;
@@ -7371,19 +7436,21 @@ fn a_velocity_loop_entered_from_current_mode_carries_no_earlier_charge() {
     let mut plant = Plant::new(100);
     run_plant(&mut k, &sh, &mut plant, 4000);
     assert!(plant.omega_cps > 800, "cruise {}", plant.omega_cps);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = 0;
     });
     run_plant(&mut k, &sh, &mut plant, 2000);
     assert_eq!(plant.omega_cps, 0, "the shaft ran down");
     plant_to_control(&mut k, &sh, &mut plant);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 0;
     });
     while plant_tick(&mut k, &sh, &mut plant) != phase::VELOCITY {}
-    let (lv, motor) = sh.table.with(|t| (t.config.loop_velocity, t.calib.motor));
+    let (lv, motor) = sh
+        .table
+        .with_table(|t| (t.config.loop_velocity, t.calib.motor));
     let fresh = VelocityLoop::new().step(
         k.medium.omega_ref_q16,
         k.medium.omega_hat,
@@ -7406,7 +7473,7 @@ fn a_velocity_loop_entered_from_current_mode_carries_no_earlier_charge() {
 /// current that drive held. `r_q12` is the kernel's resistance.
 fn open_loop_to_current(sh: &Shared, r_q12: u16, from_current: bool) -> (i16, [i16; 20]) {
     seed(sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.calib.motor.r_q12 = r_q12;
         if from_current {
@@ -7426,7 +7493,7 @@ fn open_loop_to_current(sh: &Shared, r_q12: u16, from_current: bool) -> (i16, [i
         let w = k.fast.ticks;
         assert!(w != 0 && w < TIMING.bridge_min_ticks, "width {w}");
         plant_to_control(&mut k, sh, &mut plant);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.lifecycle.mode = Mode::OpenLoop;
             t.control.lifecycle.goal_duty = 5000;
         });
@@ -7437,7 +7504,7 @@ fn open_loop_to_current(sh: &Shared, r_q12: u16, from_current: bool) -> (i16, [i
     let held = k.fast.i_meas_last;
     assert_eq!(held, 228);
     plant_to_control(&mut k, sh, &mut plant);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.mode = Mode::Current;
         t.control.lifecycle.goal_current = held;
     });
@@ -7500,7 +7567,7 @@ fn the_first_closed_tick_after_open_loop_takes_its_reading() {
 fn a_switch_between_velocity_and_position_keeps_the_profiles_speed() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 1000;
@@ -7526,7 +7593,7 @@ fn a_switch_between_velocity_and_position_keeps_the_profiles_speed() {
             cruise > 800,
             "leg {leg}: cruise {cruise} ahead of the switch"
         );
-        sh.table.with_mut(write);
+        sh.table.with_table_mut(write);
         let mut low = i32::MAX;
         for _ in 0..1000 {
             plant_tick(&mut k, &sh, &mut plant);
@@ -7572,14 +7639,14 @@ fn phased(setup: fn(&mut ControlTable), write: fn(&mut ControlTable), phase: u8)
     let (sh, twin_sh) = (Shared::new(), Shared::new());
     for s in [&sh, &twin_sh] {
         seed(s);
-        s.table.with_mut(setup);
+        s.table.with_table_mut(setup);
     }
     let (mut k, mut twin) = (kernel(), kernel());
     for _ in 0..PHASED_LEAD + phase as u32 {
         k.on_scan(f, &sh);
         twin.on_scan(f, &twin_sh);
     }
-    sh.table.with_mut(write);
+    sh.table.with_table_mut(write);
     let (mut cmds, mut twin_cmds) = ([(0, 0); PHASED_TICKS], [(0, 0); PHASED_TICKS]);
     for n in 0..PHASED_TICKS {
         k.on_scan(f, &sh);
@@ -7683,7 +7750,7 @@ fn goal_duty_lands_at_the_control_phase() {
 fn the_chain_runs_in_phase_order() {
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.mode = Mode::Velocity;
         t.control.lifecycle.goal_velocity = 1000;
@@ -7691,7 +7758,7 @@ fn the_chain_runs_in_phase_order() {
     let mut k = kernel();
     let f = frame(2000, BIAS);
     let published = |sh: &Shared| {
-        sh.table.with(|t| {
+        sh.table.with_table(|t| {
             (
                 t.telemetry.estimates.vbus_counts,
                 t.telemetry.state.mode_active,
@@ -7826,7 +7893,7 @@ fn a_held_shaft_is_asked_over_the_move_speed_up_to_the_ceiling() {
     const MOVE_CPS: i32 = 300;
     let sh = Shared::new();
     seed(&sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.config.loop_position.velocity_limit_cps = MOVE_CPS as u16;
         t.config.fault_cfg.pos_error_counts = u16::MAX;
         t.control.lifecycle.goal_position = 3000;
@@ -7921,7 +7988,7 @@ mod streaming {
             assert!(matches!(k.io.motor.last, Some(MotorCmd::Disabled)));
         }
         assert_eq!(k.faults.mask(), faults::BIT_SENSOR);
-        sh.table.with(|t| {
+        sh.table.with_table(|t| {
             assert_eq!(t.telemetry.state.fault_code, faults::CODE_SENSOR);
             assert_eq!(t.telemetry.common.fault_flags, faults::BIT_SENSOR);
         });
@@ -8063,7 +8130,7 @@ struct ThrownHold {
 /// stored set's loops, torque on with `goal` set.
 fn thrown_kernel(sh: &Shared, goal: i32) -> Kernel<FakeIo> {
     seed(sh);
-    sh.table.with_mut(|t| {
+    sh.table.with_table_mut(|t| {
         t.control.lifecycle.torque_enable = true;
         t.control.lifecycle.goal_position = goal;
         // the loops and the observer of the development servo's stored set
@@ -8202,7 +8269,7 @@ fn a_goal_a_mode_change_and_the_run_edge_clear_a_thrown_hold() {
     let sh = Shared::new();
     let (mut k, mut plant) = thrown_wide(&sh);
     sh.table
-        .with_mut(|t| t.control.lifecycle.goal_position = plant.goal + 100);
+        .with_table_mut(|t| t.control.lifecycle.goal_position = plant.goal + 100);
     for _ in 0..4 * DECIM_MED {
         let f = plant.step(k.fast.duty_q15);
         k.on_scan(f, &sh);
@@ -8213,7 +8280,7 @@ fn a_goal_a_mode_change_and_the_run_edge_clear_a_thrown_hold() {
     for mode_change in [true, false] {
         let sh = Shared::new();
         let (mut k, mut plant) = thrown_wide(&sh);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             if mode_change {
                 t.control.lifecycle.mode = Mode::Velocity;
             } else {

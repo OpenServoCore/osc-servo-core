@@ -4,26 +4,40 @@ use control_table::{RegisterFile, Snapshot};
 use heapless::Vec;
 use osc_protocol::FrameBytes;
 use osc_protocol::frame::uid_prefix_matches;
-use osc_protocol::table::{STATUS_FLAG_UNSAVED, STATUS_SAVE_CLEARS};
 use osc_protocol::wire::{Id, MAX_PAYLOAD, MgmtOp, ResultCode};
+use osc_servo_abi::table::telemetry::{STATUS_FLAG_UNSAVED, STATUS_SAVE_CLEARS};
 
+use super::hooks::ControlTableHooks;
 use crate::kernel;
-use crate::persist::{CALIB_LEN, CONFIG_LEN, PROFILE_LEN, StoreError};
+use crate::persist::{CALIB_LEN, CONFIG_LEN, PROFILE_LEN, PersistTable, StoreError};
 use crate::regions::burst::state as burst_state;
-use crate::regions::hooks::ControlTableHooks;
+use crate::regions::control::addr::lifecycle::MODE;
+use crate::regions::field::profile::slots::PROFILE_WORDS;
+use crate::regions::profile::{PROFILE_SLOTS, SPANS_PER_SLOT};
 use crate::regions::{
     CALIB_BASE_ADDR, CALIB_REGION_SIZE, CONFIG_BASE_ADDR, CONFIG_REGION_SIZE, PROFILE_BASE_ADDR,
     PROFILE_REGION_SIZE, SAVED_END, SAVED_START,
 };
 use crate::tel::{Chunk, Chunks};
-use crate::traits::{Dispatch, Dispatched, GATHER_MAX, Reboot, Reply, Request, RequestCtx, Status};
-use crate::{Error, RegionStorage, Shared, StagedWrites};
+use crate::traits::{
+    Dispatch, Dispatched, GATHER_MAX, Payload, Reboot, Reply, Request, RequestCtx, Status,
+};
+use crate::{ControlTableCell, Error, Shared, StagedWrites};
 use control_table::STAGE_ENTRY_CAP;
 
 /// A span overlapping the kernel's inputs: its commit runs under an odd
 /// configuration count (`Shared::config_commit_begin`).
 fn reaches_the_kernel(addr: u16, len: u16) -> bool {
     addr < kernel::SPAN_END && addr + len > kernel::SPAN_START
+}
+
+/// The `mode` byte a write `[addr, ..)` of `head` then `tail` lands, if it
+/// covers it.
+fn mode_in(addr: u16, head: &[u8], tail: &[u8]) -> Option<u8> {
+    let off = MODE.wrapping_sub(addr) as usize;
+    head.get(off)
+        .or_else(|| tail.get(off.wrapping_sub(head.len())))
+        .copied()
 }
 
 /// Map a control-table write/stage failure onto an osc-native result code
@@ -63,14 +77,14 @@ unsafe impl Sync for PendingWrite {}
 /// reassembly; each [`Dispatch::dispatch`] call carries its whole payload.
 pub struct Dispatcher<'a> {
     shared: &'a Shared,
-    staged: &'a mut StagedWrites,
+    staged: &'a mut StagedWrites<ControlTableCell>,
     pending: &'a mut Option<PendingWrite>,
 }
 
 impl<'a> Dispatcher<'a> {
     pub(crate) fn new(
         shared: &'a Shared,
-        staged: &'a mut StagedWrites,
+        staged: &'a mut StagedWrites<ControlTableCell>,
         pending: &'a mut Option<PendingWrite>,
     ) -> Self {
         Self {
@@ -95,7 +109,8 @@ impl<'a> Dispatcher<'a> {
     fn alert(&self) -> bool {
         self.shared
             .table
-            .with(|t| t.telemetry.common.fault_flags != 0)
+            .get(crate::regions::field::telemetry::common::FAULT_FLAGS)
+            != 0
     }
 }
 
@@ -170,19 +185,23 @@ impl Dispatch for Dispatcher<'_> {
         let (head, tail) = unsafe { (&*head, &*tail) };
         let len = (head.len() + tail.len()) as u16;
         let config = reaches_the_kernel(addr, len);
+        if let Some(mode) = mode_in(addr, head, tail) {
+            self.shared.goals_at_rest_before(mode);
+        }
         if config {
             self.shared.config_commit_begin();
         }
-        self.shared.table.store_split(addr, head, tail);
+        // SAFETY: `write` checked these bytes at `addr` on this table with
+        // `check_split` and the caller kept them unchanged (trait contract);
+        // on one core no typed access overlaps one of the stores.
+        unsafe { self.shared.table.store_split(addr, head, tail) };
         if config {
             self.shared.config_commit_end();
         }
         self.shared.bus_touch();
         self.after_commit(addr, len);
         let mut hooks = ControlTableHooks::new(reply);
-        self.shared
-            .table
-            .with(|t| t.dispatch_events(addr, len, &mut hooks));
+        self.shared.table.dispatch_events(addr, len, &mut hooks);
         hooks.finish(|| self.tel_chunks());
     }
 
@@ -198,22 +217,22 @@ impl Dispatcher<'_> {
     /// tick, which can land before this arm's lend), so the arm parks and
     /// the write still acks. DONE holds nothing: the capture is over.
     fn tel_chunks(&self) -> Chunks {
-        self.shared
-            .table
-            .with(|t| match t.burst.window.burst_state {
-                burst_state::ARMED | burst_state::CAPTURING => Chunks::NONE,
-                burst_state::IDLE if t.control.burst.burst_arm == 1 => Chunks::NONE,
-                _ => {
-                    let c = &t.control.tel;
-                    Chunks::two(
-                        Chunk::new(c.tel_chunk0_addr, c.tel_chunk0_len),
-                        Chunk::new(c.tel_chunk1_addr, c.tel_chunk1_len),
-                    )
-                }
-            })
+        use crate::regions::field::{burst::window, control};
+        let t = &self.shared.table;
+        match t.get(window::BURST_STATE) {
+            burst_state::ARMED | burst_state::CAPTURING => Chunks::NONE,
+            burst_state::IDLE if t.get(control::burst::BURST_ARM) == 1 => Chunks::NONE,
+            _ => {
+                use control::tel as c;
+                Chunks::two(
+                    Chunk::new(t.get(c::TEL_CHUNK0_ADDR), t.get(c::TEL_CHUNK0_LEN)),
+                    Chunk::new(t.get(c::TEL_CHUNK1_ADDR), t.get(c::TEL_CHUNK1_LEN)),
+                )
+            }
+        }
     }
 
-    fn send<R: Reply>(reply: &mut R, status: Status<'_>) {
+    fn send<R: Reply>(reply: &mut R, status: Status) {
         // TX overflow is a sizing bug, not a runtime error -- bench telemetry
         // catches it at integration.
         let _ = reply.send_status(status);
@@ -239,7 +258,7 @@ impl Dispatcher<'_> {
             Status {
                 result: code,
                 alert,
-                data: &[],
+                data: Payload::EMPTY,
             },
         );
     }
@@ -263,9 +282,9 @@ impl Dispatcher<'_> {
         // so one range is their whole intersect test.
         let end = addr.saturating_add(len);
         if addr < SAVED_END && end > SAVED_START {
-            self.shared
-                .table
-                .with_mut(|t| t.telemetry.common.status_flags |= STATUS_FLAG_UNSAVED);
+            let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
+            let t = &self.shared.table;
+            t.set(f, t.get(f) | STATUS_FLAG_UNSAVED);
         }
     }
 
@@ -278,7 +297,7 @@ impl Dispatcher<'_> {
             Status {
                 result: ResultCode::Instruction,
                 alert,
-                data: &[],
+                data: Payload::EMPTY,
             },
         );
     }
@@ -289,12 +308,14 @@ impl Dispatcher<'_> {
         }
         // model_number + firmware_version are contiguous at the common-block
         // front, 4-aligned: the TX engine copies them with one word load.
-        let data = RegisterFile::read(
-            &self.shared.table,
-            crate::regions::identity::addr::common::MODEL_NUMBER,
-            4,
-        )
-        .unwrap_or(&[]);
+        let data = self
+            .shared
+            .table
+            .span(crate::regions::identity::addr::common::MODEL_NUMBER, 4)
+            .unwrap_or(&[]);
+        // SAFETY: the span lies in the shared table, which outlives the reply,
+        // and every store into it is one whole unit on this core.
+        let data = unsafe { Payload::new(data) };
         Self::send(
             reply,
             Status {
@@ -322,7 +343,7 @@ impl Dispatcher<'_> {
                 Status {
                     result: ResultCode::Range,
                     alert,
-                    data: &[],
+                    data: Payload::EMPTY,
                 },
             );
         }
@@ -332,17 +353,18 @@ impl Dispatcher<'_> {
                 Status {
                     result: ResultCode::Limit,
                     alert,
-                    data: &[],
+                    data: Payload::EMPTY,
                 },
             );
         }
-        match RegisterFile::read(&self.shared.table, addr, count) {
+        match self.shared.table.span(addr, count) {
             Ok(data) => Self::send(
                 reply,
                 Status {
                     result: ResultCode::Ok,
                     alert,
-                    data,
+                    // SAFETY: as in `ping`.
+                    data: unsafe { Payload::new(data) },
                 },
             ),
             Err(_) => Self::send(
@@ -350,7 +372,7 @@ impl Dispatcher<'_> {
                 Status {
                     result: ResultCode::Range,
                     alert,
-                    data: &[],
+                    data: Payload::EMPTY,
                 },
             ),
         }
@@ -370,28 +392,31 @@ impl Dispatcher<'_> {
                 Status {
                     result,
                     alert,
-                    data: &[],
+                    data: Payload::EMPTY,
                 },
             )
         };
-        let words = self
-            .shared
-            .table
-            .with(|t| t.profile.slot_words(slot).copied());
-        let Some(words) = words else {
+        if slot >= PROFILE_SLOTS {
             return nack(reply, ResultCode::Range);
-        };
-        let mut spans = [const { MaybeUninit::<&[u8]>::uninit() }; GATHER_MAX];
+        }
+        let first = slot as usize * SPANS_PER_SLOT;
+        let words: [u16; SPANS_PER_SLOT] = core::array::from_fn(|i| {
+            PROFILE_WORDS
+                .at(first + i)
+                .map_or(0, |w| self.shared.table.get(w))
+        });
+        let mut spans = [const { MaybeUninit::<Payload>::uninit() }; GATHER_MAX];
         let mut n = 0;
         let mut total: u16 = 0;
         for w in words {
             let Some((addr, count)) = crate::regions::profile::span_of(w) else {
                 continue; // disabled word: skipped, not a terminator (sec 5.2)
             };
-            let Ok(data) = RegisterFile::read(&self.shared.table, addr, count) else {
+            let Ok(data) = self.shared.table.span(addr, count) else {
                 return nack(reply, ResultCode::Range);
             };
-            spans[n].write(data);
+            // SAFETY: as in `ping`.
+            spans[n].write(unsafe { Payload::new(data) });
             n += 1;
             total += count;
         }
@@ -426,7 +451,13 @@ impl Dispatcher<'_> {
         let pending = if hold {
             let snap = self.staged.snapshot();
             if checked.is_ok() {
-                checked = self.staged.push_split(addr, head, tail);
+                // SAFETY: `head` and `tail` passed `check_split` at `addr` on
+                // this table just above and are the same slices.
+                checked = unsafe {
+                    self.shared
+                        .table
+                        .stage_split_unchecked(addr, head, tail, self.staged)
+                };
             }
             PendingWrite::Held { snap }
         } else {
@@ -445,7 +476,7 @@ impl Dispatcher<'_> {
                         Status {
                             result: ResultCode::Busy,
                             alert,
-                            data: &[],
+                            data: Payload::EMPTY,
                         },
                     );
                 }
@@ -461,27 +492,36 @@ impl Dispatcher<'_> {
     }
 
     fn apply_commit<R: Reply>(&mut self, alert: bool, ctx: &RequestCtx, reply: &mut R) {
-        // Capture each entry's span before commit_staged clears the buffer, so
+        // Capture each entry's span before the commit clears the buffer, so
         // hooks fire on the applied values (apply-then-events, mirroring write).
         let mut spans: Vec<(u16, u16), STAGE_ENTRY_CAP> = Vec::new();
         let mut config = false;
+        let mut mode = None;
         for (addr, data) in self.staged.iter_all() {
             let len = data.len() as u16;
             config |= reaches_the_kernel(addr, len);
+            mode = mode_in(addr, data, &[]).or(mode);
             let _ = spans.push((addr, len));
+        }
+        if let Some(mode) = mode {
+            self.shared.goals_at_rest_before(mode);
         }
         // one count pair per frame: every span of the COMMIT is one set
         if config {
             self.shared.config_commit_begin();
         }
-        self.shared.table.commit_staged(self.staged);
+        for (addr, data) in self.staged.iter_all() {
+            // SAFETY: `write` staged each entry on this table type only
+            // after `check_split` passed it, and on one core no typed access
+            // overlaps one of the stores.
+            unsafe { self.shared.table.store_split(addr, data, &[]) };
+        }
+        self.staged.clear();
         Self::ack(alert, ctx, Ok(()), reply);
         let mut hooks = ControlTableHooks::new(reply);
         for &(addr, len) in &spans {
             self.after_commit(addr, len);
-            self.shared
-                .table
-                .with(|t| t.dispatch_events(addr, len, &mut hooks));
+            self.shared.table.dispatch_events(addr, len, &mut hooks);
         }
         hooks.finish(|| self.tel_chunks());
         // closed after the hooks, not right behind the stores: the ack
@@ -515,7 +555,9 @@ impl Dispatcher<'_> {
             Status {
                 result: ResultCode::Ok,
                 alert,
-                data: uid,
+                // SAFETY: the UID is written only before interrupts are on
+                // and lives as long as `Shared`.
+                data: unsafe { Payload::new(uid) },
             },
         );
     }
@@ -540,10 +582,11 @@ impl Dispatcher<'_> {
             let e = Error::ValidationError(control_table::ValidationKind::Compare);
             return Self::ack(alert, ctx, Err(e), reply);
         }
-        self.shared.table.with_mut(|t| {
-            t.config.common.id = new_id;
-            t.telemetry.common.status_flags |= STATUS_FLAG_UNSAVED;
-        });
+        use crate::regions::field::{config, telemetry};
+        let t = &self.shared.table;
+        t.set(config::common::ID, new_id);
+        let f = telemetry::common::STATUS_FLAGS;
+        t.set(f, t.get(f) | STATUS_FLAG_UNSAVED);
         reply.set_id(new_id);
         Self::ack(alert, ctx, Ok(()), reply);
     }
@@ -580,7 +623,7 @@ impl Dispatcher<'_> {
         if self
             .shared
             .table
-            .with(|t| t.control.lifecycle.torque_enable)
+            .get(crate::regions::field::control::lifecycle::TORQUE_ENABLE)
         {
             return Self::ack(alert, ctx, Err(Error::AccessError), reply);
         }
@@ -589,9 +632,9 @@ impl Dispatcher<'_> {
         let saved = self.persist_table();
         let code = match saved {
             Ok(()) => {
-                self.shared
-                    .table
-                    .with_mut(|t| t.telemetry.common.status_flags &= !STATUS_SAVE_CLEARS);
+                let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
+                let t = &self.shared.table;
+                t.set(f, t.get(f) & !STATUS_SAVE_CLEARS);
                 ResultCode::Ok
             }
             Err(StoreError) => ResultCode::Hardware,
@@ -607,21 +650,22 @@ impl Dispatcher<'_> {
         self.shared.table.zero_reserved_persistent();
         // Bounded by the region consts -- the reads cannot fail; the fallback
         // keeps the no-panic contract.
-        let config: &[u8; CONFIG_LEN] =
-            RegisterFile::read(&self.shared.table, CONFIG_BASE_ADDR, CONFIG_REGION_SIZE)
-                .ok()
-                .and_then(|s| s.try_into().ok())
-                .ok_or(StoreError)?;
-        let profile: &[u8; PROFILE_LEN] =
-            RegisterFile::read(&self.shared.table, PROFILE_BASE_ADDR, PROFILE_REGION_SIZE)
-                .ok()
-                .and_then(|s| s.try_into().ok())
-                .ok_or(StoreError)?;
-        let calib: &[u8; CALIB_LEN] =
-            RegisterFile::read(&self.shared.table, CALIB_BASE_ADDR, CALIB_REGION_SIZE)
-                .ok()
-                .and_then(|s| s.try_into().ok())
-                .ok_or(StoreError)?;
+        // SAFETY: SAVE runs in bus dispatch, the only context that stores
+        // CONFIG, PROFILE and CALIB after boot, and the slices end with
+        // this call.
+        let region = |addr, len| unsafe { self.shared.table.span(addr, len).map(|s| &*s) };
+        let config: &[u8; CONFIG_LEN] = region(CONFIG_BASE_ADDR, CONFIG_REGION_SIZE)
+            .ok()
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StoreError)?;
+        let profile: &[u8; PROFILE_LEN] = region(PROFILE_BASE_ADDR, PROFILE_REGION_SIZE)
+            .ok()
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StoreError)?;
+        let calib: &[u8; CALIB_LEN] = region(CALIB_BASE_ADDR, CALIB_REGION_SIZE)
+            .ok()
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StoreError)?;
         self.shared.with_pos_lut(|k| {
             let lut = k.first_chunk().ok_or(StoreError)?;
             store.save(config, profile, calib, lut)
@@ -647,7 +691,7 @@ impl Dispatcher<'_> {
         if self
             .shared
             .table
-            .with(|t| t.control.lifecycle.torque_enable)
+            .get(crate::regions::field::control::lifecycle::TORQUE_ENABLE)
         {
             return Self::ack(alert, ctx, Err(Error::AccessError), reply);
         }

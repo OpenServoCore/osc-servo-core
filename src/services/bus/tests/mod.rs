@@ -2,18 +2,21 @@
 //! drives one decoded [`Request`] with a recording [`FakeReply`] and asserts on
 //! the decoded reply shape (result / alert / data) plus any staged side effect.
 
+use crate::test_support::WholeTable;
 use heapless::Vec;
 
 use osc_protocol::FrameBytes;
-use osc_protocol::table::STATUS_FLAG_UNSAVED;
 use osc_protocol::wire::{MgmtOp, ResultCode};
+use osc_servo_abi::table::telemetry::STATUS_FLAG_UNSAVED;
 
-use crate::regions::CONTROL_BASE_ADDR;
 use crate::regions::config::BaudRate;
+use crate::regions::{CONTROL_BASE_ADDR, PROFILE_BASE_ADDR, PROFILE_REGION_SIZE};
 use crate::services::bus::Dispatcher;
 use crate::tel::{Chunk, Chunks};
-use crate::traits::{Dispatch, Dispatched, Reboot, Reply, Request, RequestCtx, SendError, Status};
-use crate::{RegionStorage, Shared, StagedWrites};
+use crate::traits::{
+    Dispatch, Dispatched, Payload, Reboot, Reply, Request, RequestCtx, SendError, Status,
+};
+use crate::{ControlTableCell, Shared, StagedWrites};
 
 /// One recorded `send_status` call.
 struct Sent {
@@ -62,9 +65,11 @@ impl FakeReply {
 }
 
 impl Reply for FakeReply {
-    fn send_status(&mut self, status: Status<'_>) -> Result<(), SendError> {
+    fn send_status(&mut self, status: Status) -> Result<(), SendError> {
         let mut data = Vec::new();
-        data.extend_from_slice(status.data)
+        // SAFETY: a test is single-threaded: nothing stores the table
+        // while the copy runs.
+        data.extend_from_slice(unsafe { &*status.data.as_ptr() })
             .map_err(|_| SendError::Overflow)?;
         self.sends
             .push(Sent {
@@ -80,11 +85,13 @@ impl Reply for FakeReply {
         &mut self,
         result: ResultCode,
         alert: bool,
-        spans: &[&[u8]],
+        spans: &[Payload],
     ) -> Result<(), SendError> {
         let mut data = Vec::new();
-        for s in spans {
-            data.extend_from_slice(s).map_err(|_| SendError::Overflow)?;
+        for &s in spans {
+            // SAFETY: as in `send_status`.
+            data.extend_from_slice(unsafe { &*s.as_ptr() })
+                .map_err(|_| SendError::Overflow)?;
         }
         self.gather_spans = spans.len();
         self.sends
@@ -129,7 +136,12 @@ impl Reply for FakeReply {
 /// Dispatch one request and deliver a PASS verdict -- the common whole-exchange
 /// shape (dispatch stages effects; the verdict commit promotes a staged table
 /// effect, exactly as the bus does after a clean CRC).
-fn go(shared: &Shared, staged: &mut StagedWrites, req: Request<'_>, may_reply: bool) -> FakeReply {
+fn go(
+    shared: &Shared,
+    staged: &mut StagedWrites<ControlTableCell>,
+    req: Request<'_>,
+    may_reply: bool,
+) -> FakeReply {
     let mut reply = FakeReply::new();
     let mut pending = None;
     let mut d = Dispatcher::new(shared, staged, &mut pending);
@@ -146,7 +158,7 @@ fn go(shared: &Shared, staged: &mut StagedWrites, req: Request<'_>, may_reply: b
 fn enable_torque(shared: &Shared) {
     shared
         .table
-        .with_mut(|t| t.control.lifecycle.torque_enable = true);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
 }
 
 // --- Ping -----------------------------------------------------------------
@@ -154,7 +166,7 @@ fn enable_torque(shared: &Shared) {
 #[test]
 fn ping_replies_model_and_firmware() {
     let shared = Shared::new();
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         t.identity.common.model_number = 0x1234;
         t.identity.common.firmware_version = 0x7856;
     });
@@ -180,7 +192,7 @@ fn read_returns_table_slice() {
     let shared = Shared::new();
     shared
         .table
-        .with_mut(|t| t.identity.common.model_number = 0xABCD);
+        .with_table_mut(|t| t.identity.common.model_number = 0xABCD);
     let mut staged = StagedWrites::new();
     let reply = go(
         &shared,
@@ -274,7 +286,7 @@ use crate::regions::profile::span_word;
 /// Slot 0 -> two spans: model_number (2 B at 0x000) and comms id (1 B).
 fn seed_profile_slot0(shared: &Shared) {
     use crate::regions::config::addr::common::ID;
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         t.identity.common.model_number = 0xABCD;
         t.config.common.id = 7;
         t.profile.slots.profile_words[0] = span_word(0, 2);
@@ -296,7 +308,7 @@ fn profile_read_gathers_spans_in_order() {
 #[test]
 fn profile_read_skips_disabled_words() {
     let shared = Shared::new();
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         t.identity.common.model_number = 0xABCD;
         // Hole at word 0 and word 2: disabled words are skipped, not
         // terminators (sec 5.2).
@@ -333,7 +345,7 @@ fn profile_read_oob_span_rejects_range() {
     // addr 1020 + count 8 overruns the 1024 B table.
     shared
         .table
-        .with_mut(|t| t.profile.slots.profile_words[0] = span_word(1020, 8));
+        .with_table_mut(|t| t.profile.slots.profile_words[0] = span_word(1020, 8));
     let mut staged = StagedWrites::new();
     let reply = go(&shared, &mut staged, Request::ReadProfile { slot: 0 }, true);
     assert_eq!(reply.last().result, ResultCode::Range);
@@ -343,7 +355,7 @@ fn profile_read_oob_span_rejects_range() {
 fn profile_read_over_ceiling_rejects_limit() {
     let shared = Shared::new();
     // 5 x 63 B = 315 B > MAX_PAYLOAD.
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         for w in &mut t.profile.slots.profile_words[..5] {
             *w = span_word(0, 63);
         }
@@ -385,7 +397,11 @@ fn write_acks_ok_and_mutates() {
     );
     assert_eq!(reply.last().result, ResultCode::Ok);
     assert!(reply.last().data.is_empty());
-    assert!(shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 }
 
 #[test]
@@ -433,7 +449,7 @@ fn a_brush_resistance_over_the_winding_is_refused() {
     ] {
         assert_eq!(go(R_BRUSH_Q12, &x.to_le_bytes()).last().result, want, "{x}");
     }
-    assert_eq!(shared.table.with(|t| t.calib.motor.r_brush_q12), 3725);
+    assert_eq!(shared.table.with_table(|t| t.calib.motor.r_brush_q12), 3725);
     // r_q12 through ke_vpc_q412, then the pair, in one write
     let at = (R_BRUSH_Q12 - R_Q12) as usize;
     let mut set = [0u8; 64];
@@ -441,7 +457,7 @@ fn a_brush_resistance_over_the_winding_is_refused() {
     set[at..at + 4].copy_from_slice(&[0x88, 0x13, 0xec, 0x09]);
     let set = &set[..at + 4];
     assert_eq!(go(R_Q12, set).last().result, ResultCode::Ok);
-    let m = shared.table.with(|t| t.calib.motor);
+    let m = shared.table.with_table(|t| t.calib.motor);
     assert_eq!((m.r_q12, m.r_brush_q12, m.brush_cps), (5000, 5000, 2540));
 }
 
@@ -463,7 +479,7 @@ fn the_current_terms_are_refused_over_their_bound() {
             assert_eq!(go(addr, &x.to_le_bytes()).last().result, want, "{addr} {x}");
         }
     }
-    let f = shared.table.with(|t| t.config.fusion);
+    let f = shared.table.with_table(|t| t.config.fusion);
     assert_eq!(
         (f.pot_steady_counts_per_a, f.pot_fast_counts_per_a),
         (POT_COUNTS_PER_A_MAX, POT_COUNTS_PER_A_MAX)
@@ -489,7 +505,7 @@ fn write_config_allowed_with_torque_on() {
         true,
     );
     assert_eq!(reply.last().result, ResultCode::Ok);
-    assert_eq!(shared.table.with(|t| t.config.common.id), 5);
+    assert_eq!(shared.table.with_table(|t| t.config.common.id), 5);
     assert_eq!(reply.staged_id, Some(5));
 }
 
@@ -508,7 +524,11 @@ fn write_applies_even_when_may_reply_false() {
         false,
     );
     assert_eq!(reply.count(), 0);
-    assert!(shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 }
 
 #[test]
@@ -585,11 +605,19 @@ fn hold_write_stages_without_touching_live_table() {
         true,
     );
     assert_eq!(reply.last().result, ResultCode::Ok);
-    assert!(!shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        !shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 
     let reply = go(&shared, &mut staged, Request::Commit, true);
     assert_eq!(reply.last().result, ResultCode::Ok);
-    assert!(shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 }
 
 #[test]
@@ -608,7 +636,11 @@ fn commit_silent_when_may_reply_false() {
     );
     let reply = go(&shared, &mut staged, Request::Commit, false);
     assert_eq!(reply.count(), 0);
-    assert!(shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 }
 
 // --- Mgmt -----------------------------------------------------------------
@@ -624,7 +656,12 @@ fn reboot_req(args: &[u8]) -> Request<'_> {
 fn mgmt_reboot_acks_and_stages_the_app() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let reply = go(&shared, &mut staged, reboot_req(&[Reboot::MODE_APP]), true);
+    let reply = go(
+        &shared,
+        &mut staged,
+        reboot_req(&[osc_protocol::frame::Reboot::MODE_APP]),
+        true,
+    );
     assert_eq!(reply.last().result, ResultCode::Ok);
     assert!(reply.last().data.is_empty());
     assert_eq!(reply.reboot, Some(Reboot::App));
@@ -634,7 +671,12 @@ fn mgmt_reboot_acks_and_stages_the_app() {
 fn mgmt_reboot_stages_without_ack_when_silent() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let reply = go(&shared, &mut staged, reboot_req(&[Reboot::MODE_APP]), false);
+    let reply = go(
+        &shared,
+        &mut staged,
+        reboot_req(&[osc_protocol::frame::Reboot::MODE_APP]),
+        false,
+    );
     assert_eq!(reply.count(), 0);
     assert_eq!(reply.reboot, Some(Reboot::App));
 }
@@ -643,7 +685,10 @@ fn mgmt_reboot_stages_without_ack_when_silent() {
 fn mgmt_reboot_into_the_bootloader_stages_the_named_rate() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let args = [Reboot::MODE_BOOTLOADER, BaudRate::B1000000.as_idx()];
+    let args = [
+        osc_protocol::frame::Reboot::MODE_BOOTLOADER,
+        BaudRate::B1000000.as_idx(),
+    ];
     let reply = go(&shared, &mut staged, reboot_req(&args), true);
     assert_eq!(reply.last().result, ResultCode::Ok);
     assert_eq!(reply.reboot, Some(Reboot::Bootloader(BaudRate::B1000000)));
@@ -749,7 +794,7 @@ fn mgmt_req(op: MgmtOp) -> Request<'static> {
 fn dirty(shared: &Shared) -> u8 {
     shared
         .table
-        .with(|t| t.telemetry.common.status_flags & STATUS_FLAG_UNSAVED)
+        .with_table(|t| t.telemetry.common.status_flags & STATUS_FLAG_UNSAVED)
 }
 
 /// CRC fingerprint of the live persisted regions, mirroring FakeStore::save.
@@ -759,13 +804,15 @@ fn table_crc(shared: &Shared) -> u32 {
         PROFILE_BASE_ADDR, PROFILE_REGION_SIZE,
     };
     use control_table::RegisterFile;
-    let config = RegisterFile::read(&shared.table, CONFIG_BASE_ADDR, CONFIG_REGION_SIZE).unwrap();
-    let profile =
-        RegisterFile::read(&shared.table, PROFILE_BASE_ADDR, PROFILE_REGION_SIZE).unwrap();
-    let calib = RegisterFile::read(&shared.table, CALIB_BASE_ADDR, CALIB_REGION_SIZE).unwrap();
+    let mut config = [0u8; CONFIG_REGION_SIZE as usize];
+    let mut profile = [0u8; PROFILE_REGION_SIZE as usize];
+    let mut calib = [0u8; CALIB_REGION_SIZE as usize];
+    shared.table.read(CONFIG_BASE_ADDR, &mut config).unwrap();
+    shared.table.read(PROFILE_BASE_ADDR, &mut profile).unwrap();
+    shared.table.read(CALIB_BASE_ADDR, &mut calib).unwrap();
     let mut crc = osc_protocol::crc::osc_crc_continue(
-        osc_protocol::crc::osc_crc_continue(osc_protocol::crc::osc_crc(config), profile),
-        calib,
+        osc_protocol::crc::osc_crc_continue(osc_protocol::crc::osc_crc(&config), &profile),
+        &calib,
     );
     shared.with_pos_lut(|k| {
         for c in &k[..INTERVALS] {
@@ -791,7 +838,7 @@ fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
             ..Default::default()
         },
         &crate::ProtectionSeed::from_chain(
-            &crate::regions::config::TEST_PROTECTION,
+            &crate::test_support::TEST_PROTECTION,
             60,
             14_884,
             3300,
@@ -799,7 +846,7 @@ fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
             1_600,
         ),
     );
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         t.calib.pot.raw_min = 100;
         t.calib.pot.raw_max = 4000;
         t.control.lifecycle.goal_position = 2000;
@@ -809,11 +856,11 @@ fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
     for f in ControlTable::FIELDS.iter().filter(|f| f.writable) {
         shared
             .table
-            .with_mut(|t| t.telemetry.common.status_flags &= !STATUS_FLAG_UNSAVED);
-        let held = RegisterFile::read(&shared.table, f.addr, f.width)
-            .unwrap()
-            .to_vec();
-        let reply = go(&shared, &mut staged, write(f.addr, &held, false), true);
+            .with_table_mut(|t| t.telemetry.common.status_flags &= !STATUS_FLAG_UNSAVED);
+        let mut buf = [0u8; 64];
+        let held = &mut buf[..f.width as usize];
+        shared.table.read(f.addr, held).unwrap();
+        let reply = go(&shared, &mut staged, write(f.addr, held, false), true);
         assert_eq!(reply.last().result, ResultCode::Ok, "{}", f.name);
         let saved = (0x150..0x300).contains(&f.addr);
         inside += saved as u32;
@@ -832,7 +879,9 @@ fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
 fn a_write_to_vdd_mv_is_refused() {
     use crate::regions::calib::addr::supply::VDD_MV;
     let shared = Shared::new();
-    shared.table.with_mut(|t| t.calib.supply.vdd_mv = 3300);
+    shared
+        .table
+        .with_table_mut(|t| t.calib.supply.vdd_mv = 3300);
     let mut staged = StagedWrites::new();
     let reply = go(
         &shared,
@@ -841,11 +890,11 @@ fn a_write_to_vdd_mv_is_refused() {
         true,
     );
     assert_eq!(reply.last().result, ResultCode::Access);
-    assert_eq!(shared.table.with(|t| t.calib.supply.vdd_mv), 3300);
+    assert_eq!(shared.table.with_table(|t| t.calib.supply.vdd_mv), 3300);
     assert_eq!(dirty(&shared), 0);
 }
 
-fn write_at(shared: &Shared, staged: &mut StagedWrites, addr: u16, data: &[u8]) {
+fn write_at(shared: &Shared, staged: &mut StagedWrites<ControlTableCell>, addr: u16, data: &[u8]) {
     let reply = go(
         shared,
         staged,
@@ -987,7 +1036,7 @@ fn dirty_bit_tracks_persistent_regions_only() {
     assert_eq!(dirty(&shared), 0, "volatile CONTROL writes don't mark");
     shared
         .table
-        .with_mut(|t| t.control.lifecycle.torque_enable = false);
+        .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
 
     write_at(
         &shared,
@@ -1015,12 +1064,12 @@ fn a_calib_write_or_a_table_commit_marks_unsaved() {
     static STORE: FakeStore = FakeStore::new();
     let shared = Shared::new();
     shared.seed_store(&STORE);
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         t.calib.pot.raw_min = 200;
         t.calib.pot.raw_max = 3800;
     });
     let mut staged = StagedWrites::new();
-    let save = |shared: &Shared, staged: &mut StagedWrites| {
+    let save = |shared: &Shared, staged: &mut StagedWrites<ControlTableCell>| {
         go(shared, staged, mgmt_req(MgmtOp::Save), true);
         assert_eq!(dirty(shared), 0);
     };
@@ -1147,7 +1196,7 @@ fn assign_matching_uid_sets_id_before_ack() {
     assert_eq!(reply.staged_id, None, "immediate, not deferred");
     // Mirrored into the config table so a later SAVE persists it -- which
     // also marks modified-since-save (sec 9.4).
-    assert_eq!(shared.table.with(|t| t.config.common.id), 42);
+    assert_eq!(shared.table.with_table(|t| t.config.common.id), 42);
     assert_eq!(dirty(&shared), 1);
     assert_eq!(shared.config_seq(), 0, "the kernel reads no id");
 }
@@ -1156,7 +1205,7 @@ fn assign_matching_uid_sets_id_before_ack() {
 fn assign_foreign_uid_is_silent_and_inert() {
     let shared = shared_with_uid();
     let mut staged = StagedWrites::new();
-    let before = shared.table.with(|t| t.config.common.id);
+    let before = shared.table.with_table(|t| t.config.common.id);
     let mut uid = UID;
     uid[15] ^= 0x80;
     let reply = go(
@@ -1170,7 +1219,7 @@ fn assign_foreign_uid_is_silent_and_inert() {
     );
     assert_eq!(reply.count(), 0);
     assert_eq!(reply.set_id, None);
-    assert_eq!(shared.table.with(|t| t.config.common.id), before);
+    assert_eq!(shared.table.with_table(|t| t.config.common.id), before);
 }
 
 #[test]
@@ -1207,7 +1256,7 @@ fn assign_noreply_still_applies() {
     );
     assert_eq!(reply.count(), 0);
     assert_eq!(reply.set_id, Some((9, 0)));
-    assert_eq!(shared.table.with(|t| t.config.common.id), 9);
+    assert_eq!(shared.table.with_table(|t| t.config.common.id), 9);
 }
 
 // --- Unsupported ----------------------------------------------------------
@@ -1235,7 +1284,7 @@ fn alert_bit_set_when_fault_flags_nonzero() {
     let shared = Shared::new();
     shared
         .table
-        .with_mut(|t| t.telemetry.common.fault_flags = 0x04);
+        .with_table_mut(|t| t.telemetry.common.fault_flags = 0x04);
     let mut staged = StagedWrites::new();
     let reply = go(&shared, &mut staged, Request::Ping, true);
     assert!(reply.last().alert);
@@ -1265,7 +1314,7 @@ fn write(addr: u16, data: &[u8], hold: bool) -> Request<'_> {
 /// mirrors the bus rebuilding one per wake.
 fn disp<'a>(
     shared: &'a Shared,
-    staged: &'a mut StagedWrites,
+    staged: &'a mut StagedWrites<ControlTableCell>,
     pending: &'a mut Option<crate::services::bus::PendingWrite>,
 ) -> Dispatcher<'a> {
     Dispatcher::new(shared, staged, pending)
@@ -1286,12 +1335,20 @@ fn write_stages_then_commit_applies() {
     assert!(matches!(out, Dispatched::Pending));
     assert_eq!(reply.last().result, ResultCode::Ok);
     // Staged only -- the live table is untouched until the verdict commits.
-    assert!(!shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        !shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 
     // SAFETY: the request bytes outlive the verdict.
 
     unsafe { disp(&shared, &mut staged, &mut pending).commit(&mut reply) };
-    assert!(shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
     assert!(pending.is_none());
     assert!(
         staged.is_empty(),
@@ -1317,7 +1374,11 @@ fn write_reverts_on_fail_verdict() {
     disp(&shared, &mut staged, &mut pending).revert();
     assert!(pending.is_none());
     assert!(staged.is_empty());
-    assert!(!shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        !shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 }
 
 #[test]
@@ -1339,15 +1400,26 @@ fn write_validation_reject_nacks_nothing_staged() {
     assert!(pending.is_none());
 }
 
+/// Fill the staging data buffer to capacity with checked writes: PROFILE's
+/// 64 bytes, staged back as they stand. Returns the filler's entry count.
+fn fill_staging(shared: &Shared, staged: &mut StagedWrites<ControlTableCell>) -> usize {
+    use control_table::{RegisterFile, STAGE_DATA_CAP};
+    let mut words = [0u8; PROFILE_REGION_SIZE as usize];
+    shared.table.read(PROFILE_BASE_ADDR, &mut words).unwrap();
+    for _ in 0..STAGE_DATA_CAP / words.len() {
+        shared
+            .table
+            .stage(PROFILE_BASE_ADDR, &words, staged)
+            .unwrap();
+    }
+    staged.iter_all().count()
+}
+
 #[test]
 fn held_write_staging_full_nacks_busy_nothing_staged() {
-    use control_table::STAGE_DATA_CAP;
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    // Fill the staging data buffer to capacity (direct push bypasses validate).
-    staged
-        .push(CONTROL_BASE_ADDR, &[0u8; STAGE_DATA_CAP])
-        .unwrap();
+    let filler = fill_staging(&shared, &mut staged);
 
     let mut pending = None;
     let mut reply = FakeReply::new();
@@ -1360,20 +1432,17 @@ fn held_write_staging_full_nacks_busy_nothing_staged() {
     // Held entries filled the buffer -- a COMMIT drains it, so Busy is honest.
     assert_eq!(reply.last().result, ResultCode::Busy);
     assert!(pending.is_none());
-    // Nothing staged on top: only the pre-existing filler entry remains.
-    assert_eq!(staged.iter_all().count(), 1);
+    // Nothing staged on top: only the pre-existing filler entries remain.
+    assert_eq!(staged.iter_all().count(), filler);
 }
 
 /// A plain write commits from its request bytes, so held entries filling the
 /// staging buffer do not refuse it, and it leaves them staged.
 #[test]
 fn plain_write_needs_no_staging_room() {
-    use control_table::STAGE_DATA_CAP;
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    staged
-        .push(CONTROL_BASE_ADDR, &[0u8; STAGE_DATA_CAP])
-        .unwrap();
+    let filler = fill_staging(&shared, &mut staged);
 
     let mut pending = None;
     let mut reply = FakeReply::new();
@@ -1387,8 +1456,13 @@ fn plain_write_needs_no_staging_room() {
     assert_eq!(reply.last().result, ResultCode::Ok);
     // SAFETY: the request bytes outlive the verdict.
     unsafe { disp(&shared, &mut staged, &mut pending).commit(&mut reply) };
-    assert_eq!(shared.table.with(|t| t.control.lifecycle.goal_velocity), 7);
-    assert_eq!(staged.iter_all().count(), 1);
+    assert_eq!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.goal_velocity),
+        7
+    );
+    assert_eq!(staged.iter_all().count(), filler);
 }
 
 #[test]
@@ -1418,7 +1492,11 @@ fn dangling_pending_write_auto_reverts_on_next_dispatch() {
         );
         assert!(pending.is_none());
         assert!(staged.is_empty());
-        assert!(!shared.table.with(|t| t.control.lifecycle.torque_enable));
+        assert!(
+            !shared
+                .table
+                .with_table(|t| t.control.lifecycle.torque_enable)
+        );
     }
 }
 
@@ -1454,8 +1532,17 @@ fn real_commit_after_dangling_write_applies_only_held_entries() {
         RequestCtx { may_reply: true },
         &mut reply,
     );
-    assert!(shared.table.with(|t| t.control.lifecycle.torque_enable));
-    assert_eq!(shared.table.with(|t| t.control.lifecycle.goal_velocity), 0);
+    assert!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
+    assert_eq!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.goal_velocity),
+        0
+    );
 }
 
 #[test]
@@ -1481,7 +1568,11 @@ fn held_write_keeps_entries_through_its_verdict() {
         !staged.is_empty(),
         "the held entry survives its own verdict"
     );
-    assert!(!shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        !shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 
     // A real COMMIT lands it.
     disp(&shared, &mut staged, &mut pending).dispatch(
@@ -1489,7 +1580,11 @@ fn held_write_keeps_entries_through_its_verdict() {
         RequestCtx { may_reply: true },
         &mut reply,
     );
-    assert!(shared.table.with(|t| t.control.lifecycle.torque_enable));
+    assert!(
+        shared
+            .table
+            .with_table(|t| t.control.lifecycle.torque_enable)
+    );
 }
 
 #[test]
@@ -1545,7 +1640,7 @@ fn hooks_fire_on_real_commit() {
 /// a PASS verdict into the caller's recording reply.
 fn pass(
     shared: &Shared,
-    staged: &mut StagedWrites,
+    staged: &mut StagedWrites<ControlTableCell>,
     pending: &mut Option<crate::services::bus::PendingWrite>,
     reply: &mut FakeReply,
     req: Request<'_>,
@@ -1644,7 +1739,7 @@ fn chunk_writes_land_and_an_arm_over_no_row_disarms() {
         go(write_chunks(&row, false));
         go(write(addr, &v, false));
         go(write(TEL_COUNT, &[5, 0], false));
-        let t = shared.table.with(|t| t.control.tel);
+        let t = shared.table.with_table(|t| t.control.tel);
         let got = if addr == TEL_CHUNK0_ADDR {
             t.tel_chunk0_addr
         } else {
@@ -1784,7 +1879,7 @@ fn config_commits_step_the_count_one_pair_per_frame() {
     use crate::regions::config::addr::pos_phys::POS_MIN_PHYS_COUNTS;
     use crate::regions::control::addr::lifecycle::GOAL_DUTY;
     let shared = Shared::new();
-    shared.table.with_mut(|t| {
+    shared.table.with_table_mut(|t| {
         t.config.pos_phys.pos_max_phys_counts = 4095;
         t.config.pos_soft.pos_max_soft_counts = 4095;
     });
@@ -1835,7 +1930,7 @@ fn a_common_block_write_leaves_the_kernel_configuration_alone() {
         uid: FrameBytes::from(&UID[..]),
         new_id: 42,
     });
-    shared.table.with(|t| {
+    shared.table.with_table(|t| {
         let c = &t.config;
         assert_eq!(
             (c.common.baud_rate_idx, c.common.response_deadline_us),
@@ -1844,4 +1939,124 @@ fn a_common_block_write_leaves_the_kernel_configuration_alone() {
         assert_eq!(c.common.id, 42);
     });
     assert_eq!(shared.config_seq(), 0);
+}
+
+// --- A mode change resets the goals -----------------------------------------
+
+/// Current mode with every goal off its rest, the stops at 128..3760, the
+/// cap at 901, the estimate at `theta_q16`.
+fn left_behind(shared: &Shared, torque: bool, theta_q16: i32) {
+    use crate::Mode;
+    shared.table.with_table_mut(|t| {
+        t.config.limits.current_limit_counts = 901;
+        t.config.pos_phys.pos_min_phys_counts = 128;
+        t.config.pos_phys.pos_max_phys_counts = 3760;
+        let l = &mut t.control.lifecycle;
+        l.torque_enable = torque;
+        l.mode = Mode::Current;
+        l.goal_duty = 500;
+        l.goal_current = -84;
+        l.goal_velocity = -449;
+        l.goal_position = 2000;
+        t.telemetry.estimates.theta_hat_q16 = theta_q16;
+    });
+}
+
+/// (goal_duty, goal_current, goal_velocity, goal_position).
+fn goals(shared: &Shared) -> (i16, i16, i32, i32) {
+    shared.table.with_table(|t| {
+        let l = &t.control.lifecycle;
+        (
+            l.goal_duty,
+            l.goal_current,
+            l.goal_velocity,
+            l.goal_position,
+        )
+    })
+}
+
+/// A committed write that changes `mode`, torque on or off, from a WRITE
+/// or a GWRITE's silent slice: `goal_duty`, `goal_current` and
+/// `goal_velocity` read 0 and `goal_position` the present position, the
+/// estimate rounded to the count and held inside the physical stops.
+#[test]
+fn a_mode_change_resets_every_goal_it_does_not_carry() {
+    use crate::Mode;
+    use crate::regions::control::addr::lifecycle::MODE;
+    let at = |c: i32| c << 16;
+    for torque in [false, true] {
+        for may_reply in [true, false] {
+            for (theta_q16, seed) in [
+                (at(1234) + 0x9000, 1235),
+                (at(1234) + 0x7000, 1234),
+                (at(100), 128),
+                (at(4000), 3760),
+            ] {
+                let case = (torque, may_reply, theta_q16);
+                let shared = Shared::new();
+                left_behind(&shared, torque, theta_q16);
+                let mut staged = StagedWrites::new();
+                go(
+                    &shared,
+                    &mut staged,
+                    write(MODE, &[Mode::Position as u8], false),
+                    may_reply,
+                );
+                assert_eq!(
+                    shared.table.with_table(|t| t.control.lifecycle.mode),
+                    Mode::Position,
+                    "{case:?}"
+                );
+                assert_eq!(goals(&shared), (0, 0, 0, seed), "{case:?}");
+            }
+        }
+    }
+}
+
+/// Held writes reach the rule at their COMMIT, as one set: a goal staged
+/// ahead of the mode survives it, and the goals no entry carries reset.
+/// This is the one frame sequence that carries a mode and a goal together:
+/// a single WRITE from `mode` to a goal crosses the reserved byte at
+/// 0x0D3, which refuses it with `access`.
+#[test]
+fn a_commit_keeps_the_goals_its_held_writes_carry() {
+    use crate::Mode;
+    use crate::regions::control::addr::lifecycle::{GOAL_CURRENT, MODE};
+    let shared = Shared::new();
+    left_behind(&shared, true, 1500 << 16);
+    let mut staged = StagedWrites::new();
+    let mut pending = None;
+    let mut reply = FakeReply::new();
+    let mut go = |req| pass(&shared, &mut staged, &mut pending, &mut reply, req);
+    let cap = 200i16.to_le_bytes();
+    go(write(GOAL_CURRENT, &cap, true));
+    go(write(MODE, &[Mode::Position as u8], true));
+    assert_eq!(
+        goals(&shared),
+        (500, -84, -449, 2000),
+        "staged, not committed"
+    );
+    go(Request::Commit);
+    assert_eq!(
+        shared.table.with_table(|t| t.control.lifecycle.mode),
+        Mode::Position
+    );
+    assert_eq!(goals(&shared), (0, 200, 0, 1500));
+}
+
+/// A write of the mode in force is no change: every goal stands.
+#[test]
+fn a_write_of_the_mode_in_force_resets_nothing() {
+    use crate::Mode;
+    use crate::regions::control::addr::lifecycle::MODE;
+    let shared = Shared::new();
+    left_behind(&shared, true, 1500 << 16);
+    let mut staged = StagedWrites::new();
+    go(
+        &shared,
+        &mut staged,
+        write(MODE, &[Mode::Current as u8], false),
+        true,
+    );
+    assert_eq!(goals(&shared), (500, -84, -449, 2000));
 }

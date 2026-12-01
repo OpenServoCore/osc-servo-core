@@ -1,6 +1,6 @@
 use control_table::StagedWrites;
 
-use crate::Shared;
+use crate::{ControlTableCell, Shared};
 
 use super::dispatch::{Dispatcher, PendingWrite};
 
@@ -10,7 +10,7 @@ use super::dispatch::{Dispatcher, PendingWrite};
 /// [`Dispatcher`], which the bus rebuilds each wake. The bus driver holds one
 /// and asks it for a [`Dispatcher`] each time it has a decoded request to run.
 pub struct Session {
-    staged: StagedWrites,
+    staged: StagedWrites<ControlTableCell>,
     pending: Option<PendingWrite>,
 }
 

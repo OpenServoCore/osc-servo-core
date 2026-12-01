@@ -3,12 +3,9 @@
 //! committed nonzero `tel_count` write, at [`BAUD`] only, sized to the
 //! kernel's tick. The payload layout is `osc_protocol::tel`'s.
 
-pub use osc_protocol::tel::{BAUD, CHUNKS_MAX, Chunk, Chunks, ROW_BYTES_MAX};
+pub use osc_protocol::tel::{CHUNKS_MAX, Chunk, Chunks};
 use osc_protocol::wire::{self, LAW_BREAK_BIT_TIMES};
-
-/// Fixed batch size: one frame carries up to 16 fast-tick rows (the
-/// burst's last frame may carry fewer).
-pub const STREAM_SAMPLES_MAX: usize = wire::STREAM_SAMPLES_MAX;
+pub use osc_servo_abi::tel::{BAUD, ROW_BYTES_MAX, RowCheck, STREAM_SAMPLES_MAX};
 
 pub const STREAM_HDR: usize = wire::STREAM_HDR;
 

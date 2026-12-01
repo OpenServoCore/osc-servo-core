@@ -41,7 +41,7 @@ use crate::regions::{
     CALIB_BASE_ADDR, CALIB_REGION_SIZE, CONFIG_BASE_ADDR, CONFIG_REGION_SIZE, PROFILE_BASE_ADDR,
     PROFILE_REGION_SIZE,
 };
-use crate::{ControlTable, ControlTableCell, RegionStorage, Shared};
+use crate::{ControlTable, ControlTableCell, Shared};
 
 pub const CONFIG_LEN: usize = CONFIG_REGION_SIZE as usize;
 pub const PROFILE_LEN: usize = PROFILE_REGION_SIZE as usize;
@@ -335,15 +335,21 @@ const FIELD_WORDS: [u32; SEALED_LEN.div_ceil(32)] = {
     w
 };
 
-impl ControlTableCell {
+/// The table's persistence: SAVE's zeroing and boot's overlays.
+pub(crate) trait PersistTable {
+    fn zero_reserved_persistent(&self);
+    fn overlay_persistent(&self, config: &[u8; CONFIG_LEN], profile: &[u8; PROFILE_LEN]);
+    fn overlay_persistent_calib(&self, calib: &[u8; CALIB_LEN]);
+}
+
+impl PersistTable for ControlTableCell {
     /// SAVE: every CONFIG and CALIB byte no field covers (skip, padding)
     /// to zero, so no earlier image's leftovers are sealed again. Nothing
     /// else writes or reads those bytes.
     #[inline(never)]
-    pub fn zero_reserved_persistent(&self) {
-        // SAFETY: CONFIG_BASE_ADDR is inside the flat map (RegisterMap
-        // contract).
-        let base = unsafe { RegisterMap::base(self).add(CONFIG_BASE_ADDR as usize) };
+    fn zero_reserved_persistent(&self) {
+        // SAFETY: CONFIG_BASE_ADDR is inside the table.
+        let base = unsafe { self.as_ptr().cast::<u8>().add(CONFIG_BASE_ADDR as usize) };
         // black_box keeps the bit loop a loop: folded, it unrolls to one
         // store per reserved byte (+0.6 KB of flash)
         let words = core::hint::black_box(&FIELD_WORDS);
@@ -363,17 +369,25 @@ impl ControlTableCell {
     /// the saved regions, so model and firmware always reflect the flashed
     /// firmware. Bringup-only, pre-IRQ; sole writer (the
     /// `seed_config_defaults` contract).
-    pub fn overlay_persistent(&self, config: &[u8; CONFIG_LEN], profile: &[u8; PROFILE_LEN]) {
-        self.store_split(CONFIG_BASE_ADDR, config, &[]);
-        self.store_split(PROFILE_BASE_ADDR, profile, &[]);
+    fn overlay_persistent(&self, config: &[u8; CONFIG_LEN], profile: &[u8; PROFILE_LEN]) {
+        // SAFETY: the bytes come from an `Image::parse` image, whose
+        // `fields_allowed` held every bool and enum byte to its rule, and
+        // boot runs pre-IRQ, so no other access overlaps a store.
+        unsafe {
+            self.store_split(CONFIG_BASE_ADDR, config, &[]);
+            self.store_split(PROFILE_BASE_ADDR, profile, &[]);
+        }
     }
 
     /// Overlay a validated calib image -- whole region, nothing skipped: every
     /// field is data. RO board facts (`seed_calib_sense`, `seed_calib_board`) must be
     /// re-seeded by install AFTER this overlay so board data always wins over
     /// a stale image. Bringup-only, pre-IRQ; sole writer.
-    pub fn overlay_persistent_calib(&self, calib: &[u8; CALIB_LEN]) {
-        self.store_split(CALIB_BASE_ADDR, calib, &[]);
+    fn overlay_persistent_calib(&self, calib: &[u8; CALIB_LEN]) {
+        // SAFETY: the bytes come from a `CalibImage::parse` image, whose
+        // `fields_allowed` held every bool and enum byte to its rule, and
+        // boot runs pre-IRQ, so no other access overlaps a store.
+        unsafe { self.store_split(CALIB_BASE_ADDR, calib, &[]) };
     }
 }
 
@@ -409,9 +423,9 @@ pub fn boot_overlay_calib(shared: &Shared, slot_a: &[u8], slot_b: &[u8]) -> Boot
     match img {
         Some(img) => {
             shared.table.overlay_persistent_calib(img.calib);
-            let (raw_min, raw_max) = shared
-                .table
-                .with(|t| (t.calib.pot.raw_min, t.calib.pot.raw_max));
+            use crate::regions::field::{calib::pot, control::pos_lut::POS_LUT_STATE};
+            let raw_min = shared.table.get(pot::RAW_MIN);
+            let raw_max = shared.table.get(pot::RAW_MAX);
             let live = shared.with_pos_lut_mut(|k| {
                 let points = img.lut_points.as_chunks::<2>().0;
                 pos_lut::store_points(k, points.iter().map(|&b| i16::from_le_bytes(b)));
@@ -421,9 +435,10 @@ pub fn boot_overlay_calib(shared: &Shared, slot_a: &[u8], slot_b: &[u8]) -> Boot
                 }
                 live
             });
-            shared.table.with_mut(|t| {
-                t.control.pos_lut.pos_lut_state = if live { state::LIVE } else { state::IDENTITY }
-            });
+            shared.table.set(
+                POS_LUT_STATE,
+                if live { state::LIVE } else { state::IDENTITY },
+            );
             BootPick {
                 next_slot,
                 next_seq: img.seq.wrapping_add(1),
@@ -438,13 +453,10 @@ pub fn boot_overlay_calib(shared: &Shared, slot_a: &[u8], slot_b: &[u8]) -> Boot
 /// calibration and the points in its array. CONFIG is not carried.
 #[cfg(test)]
 pub(crate) fn rebooted(shared: &Shared) -> Shared {
-    let calib: &[u8; CALIB_LEN] =
-        RegisterFile::read(&shared.table, CALIB_BASE_ADDR, CALIB_REGION_SIZE)
-            .unwrap()
-            .try_into()
-            .unwrap();
+    let mut calib = [0u8; CALIB_LEN];
+    shared.table.read(CALIB_BASE_ADDR, &mut calib).unwrap();
     let mut img = [0u8; CALIB_IMAGE_LEN];
-    shared.with_pos_lut(|k| calib_assemble(&mut img, 1, calib, k.first_chunk().unwrap()));
+    shared.with_pos_lut(|k| calib_assemble(&mut img, 1, &calib, k.first_chunk().unwrap()));
     let booted = Shared::new();
     let pick = boot_overlay_calib(&booted, &img, &[0xFF; CALIB_IMAGE_LEN]);
     assert_eq!(pick.state, ImageState::Loaded);
@@ -455,9 +467,10 @@ pub(crate) fn rebooted(shared: &Shared) -> Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::regions::config::TEST_PROTECTION;
     use crate::regions::config::addr;
-    use crate::{ConfigDefaults, ProtectionSeed, RegionStorage};
+    use crate::test_support::TEST_PROTECTION;
+    use crate::test_support::WholeTable;
+    use crate::{ConfigDefaults, ProtectionSeed, SeedIdentity};
 
     /// A plausible table snapshot: pattern data in rule-free fields, valid
     /// (zero) bytes in every enum/bool field.
@@ -562,8 +575,11 @@ mod tests {
                 state: ImageState::Loaded
             }
         );
-        assert_eq!(table.with(|t| t.config.common.id), 8);
-        assert_eq!(table.with(|t| t.profile.slots.profile_words[0]), 0x00AA);
+        assert_eq!(table.with_table(|t| t.config.common.id), 8);
+        assert_eq!(
+            table.with_table(|t| t.profile.slots.profile_words[0]),
+            0x00AA
+        );
     }
 
     #[test]
@@ -587,7 +603,7 @@ mod tests {
                 (pick.next_slot, pick.next_seq, pick.state),
                 (next, 4, ImageState::Loaded)
             );
-            assert_eq!(table.with(|t| t.config.common.id), 7);
+            assert_eq!(table.with_table(|t| t.config.common.id), 7);
         }
     }
 
@@ -603,7 +619,7 @@ mod tests {
                 state: ImageState::Defaults
             }
         );
-        assert_eq!(table.with(|t| t.config.common.id), 1);
+        assert_eq!(table.with_table(|t| t.config.common.id), 1);
     }
 
     /// CONFIG, CALIB and PROFILE are adjacent in that order: what a SAVE
@@ -643,12 +659,12 @@ mod tests {
         config[c(addr::limits::OPENLOOP_ZERO_BRAKE)] = 0;
         let mut img = [0u8; IMAGE_LEN];
         assemble(&mut img, 1, &config, &profile);
-        let before = table.with(|t| t.identity.common);
+        let before = table.with_table(|t| t.identity.common);
         assert_eq!(
             boot_overlay(&table, &img, &[0xFF; IMAGE_LEN]).state,
             ImageState::Loaded
         );
-        table.with(|t| {
+        table.with_table(|t| {
             assert_eq!(t.config.common.id, 0xEE, "the image's first byte is id");
             let after = t.identity.common;
             assert_eq!(
@@ -682,7 +698,11 @@ mod tests {
         old[6..8].copy_from_slice(&crc.to_le_bytes());
         let table = seeded_table();
         assert_eq!(boot_overlay(&table, &old, &[0xFF; 256]), BootPick::DEFAULTS);
-        assert_eq!(table.with(|t| t.config.common.id), 1, "defaults stand");
+        assert_eq!(
+            table.with_table(|t| t.config.common.id),
+            1,
+            "defaults stand"
+        );
         let mut ours = image_of(3);
         reseal_version(&mut ours, 12);
         assert_eq!(
@@ -700,7 +720,11 @@ mod tests {
             boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
             ImageState::Defaults
         );
-        assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 0, "seeds stand");
+        assert_eq!(
+            sh.table.with_table(|t| t.calib.motor.r_q12),
+            0,
+            "seeds stand"
+        );
         assert_eq!(pos_lut_state(&sh), state::IDENTITY);
     }
 
@@ -743,7 +767,7 @@ mod tests {
     }
 
     fn pos_lut_state(sh: &Shared) -> u8 {
-        sh.table.with(|t| t.control.pos_lut.pos_lut_state)
+        sh.table.with_table(|t| t.control.pos_lut.pos_lut_state)
     }
 
     #[test]
@@ -806,8 +830,8 @@ mod tests {
                 state: ImageState::Loaded
             }
         );
-        assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 14000);
-        assert_eq!(sh.table.with(|t| t.calib.timing.tick_hz), 0x20);
+        assert_eq!(sh.table.with_table(|t| t.calib.motor.r_q12), 14000);
+        assert_eq!(sh.table.with_table(|t| t.calib.timing.tick_hz), 0x20);
         assert_eq!(pos_lut_state(&sh), state::LIVE);
         assert_eq!(array(&sh)[..INTERVALS], newer.1);
         assert_eq!(array(&sh)[INTERVALS], 0, "the fixed last point");
@@ -841,7 +865,7 @@ mod tests {
                 (pick.next_slot, pick.next_seq, pick.state),
                 (next, 4, ImageState::Loaded)
             );
-            assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 13800);
+            assert_eq!(sh.table.with_table(|t| t.calib.motor.r_q12), 13800);
             assert_eq!(pos_lut_state(&sh), state::LIVE);
         }
     }
@@ -867,7 +891,7 @@ mod tests {
                 state: ImageState::Loaded
             }
         );
-        assert_eq!(sh.table.with(|t| t.calib.pot.raw_max), 1000);
+        assert_eq!(sh.table.with_table(|t| t.calib.pot.raw_max), 1000);
         assert_eq!(pos_lut_state(&sh), state::IDENTITY);
         assert_eq!(array(&sh), [0; POINTS]);
 
@@ -876,7 +900,7 @@ mod tests {
         calib_assemble(&mut img, 5, &calib_body(), &[0; INTERVALS]);
         let pick = boot_overlay_calib(&sh, &[0xFF; CALIB_IMAGE_LEN], &img);
         assert_eq!((pick.next_slot, pick.next_seq), (Slot::A, 6));
-        assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 13800);
+        assert_eq!(sh.table.with_table(|t| t.calib.motor.r_q12), 13800);
         assert_eq!(pos_lut_state(&sh), state::IDENTITY);
     }
 
@@ -917,7 +941,7 @@ mod tests {
                 state: ImageState::Defaults
             }
         );
-        assert_eq!(table.with(|t| t.calib.timing.tick_hz), 20000);
+        assert_eq!(table.with_table(|t| t.calib.timing.tick_hz), 20000);
         assert_eq!(pos_lut_state(&sh), state::IDENTITY);
         assert_eq!(array(&sh), [0; POINTS]);
     }
@@ -930,7 +954,7 @@ mod tests {
         let table = seeded_table();
         table.seed_identity(0x0101, 3);
         boot_overlay(&table, &image_of(1), &[0xFF; IMAGE_LEN]);
-        table.with(|t| {
+        table.with_table(|t| {
             assert_eq!(t.identity.common.model_number, 0x0101);
             assert_eq!(t.identity.common.hardware_revision, 3);
             assert_eq!(t.identity.common.firmware_version, crate::FIRMWARE_VERSION);
@@ -961,7 +985,11 @@ mod tests {
             let table = seeded_table();
             let pick = boot_overlay(&table, a, b);
             assert_eq!(pick, BootPick::DEFAULTS);
-            assert_eq!(table.with(|t| t.config.common.id), 1, "defaults stand");
+            assert_eq!(
+                table.with_table(|t| t.config.common.id),
+                1,
+                "defaults stand"
+            );
         }
         // One valid slot loads whatever sits beside it.
         let table = seeded_table();
@@ -1014,7 +1042,11 @@ mod tests {
             let table = seeded_table();
             let pick = boot_overlay(&table, a, b);
             assert_eq!(pick, BootPick::DEFAULTS);
-            assert_eq!(table.with(|t| t.config.common.id), 1, "defaults stand");
+            assert_eq!(
+                table.with_table(|t| t.config.common.id),
+                1,
+                "defaults stand"
+            );
         }
         // A newer valid image beside another layout's loads as usual.
         let table = seeded_table();
@@ -1062,7 +1094,11 @@ mod tests {
             boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
             ImageState::Defaults
         );
-        assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 0, "seeds stand");
+        assert_eq!(
+            sh.table.with_table(|t| t.calib.motor.r_q12),
+            0,
+            "seeds stand"
+        );
     }
 
     /// CALIB images SAVEd while `r_q12` was the resistance as measured
@@ -1077,7 +1113,11 @@ mod tests {
             boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
             ImageState::Defaults
         );
-        assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 0, "seeds stand");
+        assert_eq!(
+            sh.table.with_table(|t| t.calib.motor.r_q12),
+            0,
+            "seeds stand"
+        );
         assert_eq!(pos_lut_state(&sh), state::IDENTITY);
     }
 
@@ -1097,7 +1137,7 @@ mod tests {
             boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
             ImageState::Defaults
         );
-        let m = sh.table.with(|t| t.calib.motor);
+        let m = sh.table.with_table(|t| t.calib.motor);
         assert_eq!(
             (m.r_q12, m.r_brush_q12, m.brush_cps),
             (0, 0, 0),
@@ -1120,7 +1160,7 @@ mod tests {
             boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
             ImageState::Defaults
         );
-        let m = sh.table.with(|t| t.calib.motor);
+        let m = sh.table.with_table(|t| t.calib.motor);
         assert_eq!((m.r_q12, m.g_window_q016), (0, 0), "seeds stand");
         assert_eq!(pos_lut_state(&sh), state::IDENTITY);
     }
@@ -1139,10 +1179,10 @@ mod tests {
             boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]).state,
             ImageState::Defaults
         );
-        let seeded = seeded_servo().table.with(|t| t.calib.gear.gear_class);
+        let seeded = seeded_servo().table.with_table(|t| t.calib.gear.gear_class);
         assert_ne!(seeded, 2);
         assert_eq!(
-            sh.table.with(|t| t.calib.gear.gear_class),
+            sh.table.with_table(|t| t.calib.gear.gear_class),
             seeded,
             "seeds stand"
         );
@@ -1166,13 +1206,13 @@ mod tests {
             boot_overlay(&table, &old, &[0xFF; IMAGE_LEN]).state,
             ImageState::Defaults
         );
-        let lp = table.with(|t| t.config.loop_position);
+        let lp = table.with_table(|t| t.config.loop_position);
         assert_eq!(
             (lp.speed_ceiling_cps, lp.velocity_limit_cps),
             (0, 0),
             "seeds stand"
         );
-        assert_eq!(table.with(|t| t.config.common.id), 1);
+        assert_eq!(table.with_table(|t| t.config.common.id), 1);
     }
 
     /// The layout before the tables joined the image: the region alone as
@@ -1193,7 +1233,11 @@ mod tests {
             boot_overlay_calib(&sh, &old, &[0xFF; CALIB_IMAGE_LEN]),
             BootPick::DEFAULTS
         );
-        assert_eq!(sh.table.with(|t| t.calib.motor.r_q12), 0, "seeds stand");
+        assert_eq!(
+            sh.table.with_table(|t| t.calib.motor.r_q12),
+            0,
+            "seeds stand"
+        );
         assert_eq!(pos_lut_state(&sh), state::IDENTITY);
         // a length claim alone: the same verdict
         old[4] ^= 0x01;

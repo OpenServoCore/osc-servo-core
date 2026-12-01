@@ -14,7 +14,7 @@ use crate::regions::config::{
     ConfigFaultCfg, ConfigFusion, ConfigLimits, ConfigLoopCurrent, ConfigLoopPosition,
     ConfigLoopVelocity, ConfigPosPhys, ConfigPosSoft, ConfigThermal, addr as config_addr,
 };
-use crate::{ControlTable, RegionStorageRaw, Shared};
+use crate::{ControlTable, Shared};
 
 /// The kernel's inputs in the table: CONFIG from the physical stops on,
 /// CALIB up to its thermal block, one run across the region boundary.
@@ -187,15 +187,9 @@ impl KernelConfig {
     /// them once.
     pub(super) fn load_floors(&mut self, shared: &Shared, timing: &KernelTiming) {
         self.rail_floor_counts = timing.rail_floor_counts;
-        let p = shared.table.region_ptr();
-        // SAFETY: raw-pointer volatile reads of aligned repr(C) fields in the
-        // static table, no `&T` formed (single-writer contract on `Kernel`).
-        let (i_window_min_ticks, v_window_min_ticks) = unsafe {
-            (
-                (&raw const (*p).calib.timing.i_window_min_ticks).read_volatile(),
-                (&raw const (*p).calib.timing.v_window_min_ticks).read_volatile(),
-            )
-        };
+        use crate::regions::field::calib::timing as f;
+        let i_window_min_ticks = shared.table.get(f::I_WINDOW_MIN_TICKS);
+        let v_window_min_ticks = shared.table.get(f::V_WINDOW_MIN_TICKS);
         self.i_window_min_ticks = i_window_min_ticks;
         self.v_floor_ticks = v_window_min_ticks;
         let [i, v] = [i_window_min_ticks, v_window_min_ticks]
@@ -211,7 +205,7 @@ impl KernelConfig {
     pub(super) fn take(&mut self, shared: &Shared, recip_arr_q24: u32, amps_q17: u32) {
         let src = shared
             .table
-            .region_ptr()
+            .as_ptr()
             .cast::<u32>()
             .wrapping_add(SPAN_START as usize / 4);
         let dst = (self as *mut Self).cast::<u32>();
@@ -219,7 +213,8 @@ impl KernelConfig {
             // SAFETY: both runs are word-aligned and SPAN_WORDS long (the
             // const asserts above); the table holds valid values of the
             // same block types at the same offsets, so `self` stays valid;
-            // volatile, as every kernel read of a transport-owned region.
+            // the caller takes only between commits, so no store lands in
+            // the span during the copy.
             unsafe { dst.add(i).write(src.add(i).read_volatile()) };
         }
         self.pos_soft = self.pos_soft.or_stops(&self.pos_phys);

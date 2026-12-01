@@ -15,21 +15,16 @@
 //! short of LIVE at SAVE drops to the identity first, so a reboot never
 //! applies a table the kernel did not.
 
-use crate::adc::{ADC_BITS, ADC_MASK};
-use osc_protocol::table::STATUS_FLAG_UNSAVED;
+use crate::adc::ADC_MASK;
+use osc_servo_abi::table::telemetry::STATUS_FLAG_UNSAVED;
 
+use crate::Shared;
 use crate::data_state::job;
 use crate::regions::control::addr::pos_lut::POS_LUT_CMD;
-use crate::{RegionStorage, Shared};
 
-pub const GRID_SHIFT: u32 = 4;
-pub const GRID: usize = 1 << GRID_SHIFT;
-pub const INTERVALS: usize = 1 << (ADC_BITS - GRID_SHIFT);
-pub const POINTS: usize = INTERVALS + 1;
-/// Points per window page: 64 B, so page, command and points ride one WRITE.
-pub const PAGE_POINTS: usize = 32;
-/// Pages covering the host-written points; the fixed last point has none.
-pub const PAGES: usize = INTERVALS / PAGE_POINTS;
+pub use osc_servo_abi::pos_lut::{
+    GRID, GRID_SHIFT, INTERVALS, PAGE_POINTS, PAGES, POINTS, cmd, state,
+};
 const FRAC_MASK: u16 = GRID as u16 - 1;
 /// A Q4 raw count's interval and its place inside it.
 const AT_SHIFT: u32 = 2 * GRID_SHIFT;
@@ -42,28 +37,6 @@ const GAIN_MAX: i32 = 16;
 /// park's position slack at four deadbands.
 pub const BAND_GAIN_MIN_Q4: u16 = GRID as u16 / 2;
 pub const BAND_GAIN_MAX_Q4: u16 = 4 * GRID as u16;
-
-/// `pos_lut_state` values. Plain consts, not an `Enum` derive: the field is
-/// RO, so no discriminant validation ever runs on it.
-pub mod state {
-    pub const IDENTITY: u8 = 0;
-    /// Pages landed since the last COMMIT; the kernel applies the identity.
-    pub const LOADING: u8 = 1;
-    pub const LIVE: u8 = 2;
-    pub const REJECT_TORQUE: u8 = 3;
-    pub const REJECT_ENDS: u8 = 4;
-    pub const REJECT_SHAPE: u8 = 5;
-}
-
-/// `pos_lut_cmd` values; the field's `le` rule admits nothing above `MAX`.
-/// A committed write carrying one runs it and reads back `NONE`.
-pub mod cmd {
-    pub const NONE: u8 = 0;
-    pub const STORE: u8 = 1;
-    pub const FETCH: u8 = 2;
-    pub const COMMIT: u8 = 3;
-    pub const MAX: u8 = COMMIT;
-}
 
 /// Store `src` into `dst` point by point, as far as the shorter runs.
 /// Volatile keeps it a loop: a plain copy or fill loop compiles to a
@@ -262,36 +235,43 @@ impl Shared {
             return;
         }
         let ran = self.with_pos_lut_mut(|k| {
-            self.table.with_mut(|t| {
-                let torque = t.control.lifecycle.torque_enable;
-                let w = &mut t.control.pos_lut;
-                let at = w.pos_lut_page as usize * PAGE_POINTS;
-                let refused = if w.pos_lut_state == state::LIVE {
-                    state::LIVE
-                } else {
-                    state::REJECT_TORQUE
-                };
-                let ran = w.pos_lut_cmd;
-                match ran {
-                    cmd::STORE if torque => w.pos_lut_state = refused,
-                    cmd::STORE => {
-                        w.pos_lut_state = state::LOADING;
-                        if let Some(dst) = k.get_mut(at..) {
-                            store_points(dst, w.pos_lut_points.iter().copied());
-                        }
+            use crate::regions::field::control::{lifecycle, pos_lut as w};
+            let t = &self.table;
+            let torque = t.get(lifecycle::TORQUE_ENABLE);
+            let at = t.get(w::POS_LUT_PAGE) as usize * PAGE_POINTS;
+            let refused = if t.get(w::POS_LUT_STATE) == state::LIVE {
+                state::LIVE
+            } else {
+                state::REJECT_TORQUE
+            };
+            let ran = t.get(w::POS_LUT_CMD);
+            match ran {
+                cmd::STORE if torque => t.set(w::POS_LUT_STATE, refused),
+                // black_box keeps each page copy a loop: folded, it unrolls
+                // to a load and a store per point (+0.4 KB of flash)
+                cmd::STORE => {
+                    t.set(w::POS_LUT_STATE, state::LOADING);
+                    if let Some(dst) = k.get_mut(at..) {
+                        let points = (0..core::hint::black_box(PAGE_POINTS))
+                            .filter_map(|i| w::POS_LUT_POINTS.at(i));
+                        store_points(dst, points.map(|p| t.get(p)));
                     }
-                    cmd::FETCH => {
-                        if let Some(src) = k.get(at..) {
-                            store_points(&mut w.pos_lut_points, src.iter().copied());
-                        }
-                    }
-                    cmd::COMMIT if torque => w.pos_lut_state = refused,
-                    cmd::COMMIT => w.pos_lut_state = state::LOADING,
-                    _ => {}
                 }
-                w.pos_lut_cmd = cmd::NONE;
-                if torque { cmd::NONE } else { ran }
-            })
+                cmd::FETCH => {
+                    if let Some(src) = k.get(at..) {
+                        let points = (0..core::hint::black_box(PAGE_POINTS))
+                            .filter_map(|i| w::POS_LUT_POINTS.at(i));
+                        for (p, &v) in points.zip(src) {
+                            t.set(p, v);
+                        }
+                    }
+                }
+                cmd::COMMIT if torque => t.set(w::POS_LUT_STATE, refused),
+                cmd::COMMIT => t.set(w::POS_LUT_STATE, state::LOADING),
+                _ => {}
+            }
+            t.set(w::POS_LUT_CMD, cmd::NONE);
+            if torque { cmd::NONE } else { ran }
         });
         let (post, cancel) = match ran {
             cmd::STORE => (0, job::LUT_COMMIT),
@@ -299,21 +279,18 @@ impl Shared {
             _ => return,
         };
         self.data_touch(post, cancel);
-        self.table
-            .with_mut(|t| t.telemetry.common.status_flags |= STATUS_FLAG_UNSAVED);
+        let f = crate::regions::field::telemetry::common::STATUS_FLAGS;
+        self.table.set(f, self.table.get(f) | STATUS_FLAG_UNSAVED);
     }
 
     /// Settle the array to what the kernel applies before SAVE persists
     /// it: a load in progress or a rejected array is the identity, so it
     /// becomes one. Bus dispatch only, torque off.
     pub fn pos_lut_settle(&self) {
-        let live = self
-            .table
-            .with(|t| t.control.pos_lut.pos_lut_state == state::LIVE);
-        if !live {
+        let f = crate::regions::field::control::pos_lut::POS_LUT_STATE;
+        if self.table.get(f) != state::LIVE {
             self.with_pos_lut_mut(|k| store_points(k, core::iter::repeat(0)));
-            self.table
-                .with_mut(|t| t.control.pos_lut.pos_lut_state = state::IDENTITY);
+            self.table.set(f, state::IDENTITY);
         }
     }
 }
@@ -321,6 +298,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::WholeTable;
     use osc_protocol::crc::osc_crc_continue;
 
     const ZERO: [i16; POINTS] = [0; POINTS];
@@ -610,7 +588,7 @@ mod tests {
 
     fn servo() -> Shared {
         let sh = Shared::new();
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.calib.pot.raw_min = MG90_A_MIN;
             t.calib.pot.raw_max = MG90_A_MAX;
         });
@@ -619,31 +597,34 @@ mod tests {
 
     fn unsaved(sh: &Shared) -> bool {
         sh.table
-            .with(|t| t.telemetry.common.status_flags & STATUS_FLAG_UNSAVED != 0)
+            .with_table(|t| t.telemetry.common.status_flags & STATUS_FLAG_UNSAVED != 0)
     }
 
     fn saved(sh: &Shared) {
         sh.table
-            .with_mut(|t| t.telemetry.common.status_flags &= !STATUS_FLAG_UNSAVED);
+            .with_table_mut(|t| t.telemetry.common.status_flags &= !STATUS_FLAG_UNSAVED);
     }
 
     fn pos_lut_state(sh: &Shared) -> u8 {
-        sh.table.with(|t| t.control.pos_lut.pos_lut_state)
+        sh.table.with_table(|t| t.control.pos_lut.pos_lut_state)
     }
 
     fn window(sh: &Shared) -> [i16; PAGE_POINTS] {
-        sh.table.with(|t| t.control.pos_lut.pos_lut_points)
+        sh.table.with_table(|t| t.control.pos_lut.pos_lut_points)
     }
 
     /// One committed window write: page, command and points as one span.
     fn command(sh: &Shared, page: u8, c: u8, points: &[i16; PAGE_POINTS]) {
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.pos_lut.pos_lut_page = page;
             t.control.pos_lut.pos_lut_cmd = c;
             t.control.pos_lut.pos_lut_points = *points;
         });
         sh.pos_lut_after_commit(POS_LUT_PAGE, 2 + 2 * PAGE_POINTS as u16);
-        assert_eq!(sh.table.with(|t| t.control.pos_lut.pos_lut_cmd), cmd::NONE);
+        assert_eq!(
+            sh.table.with_table(|t| t.control.pos_lut.pos_lut_cmd),
+            cmd::NONE
+        );
         sh.data_job_service();
     }
 
@@ -696,7 +677,7 @@ mod tests {
         command(&sh, 0, cmd::FETCH, &[0; PAGE_POINTS]);
         assert!(!unsaved(&sh), "a FETCH");
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         command(&sh, 0, cmd::STORE, &[7; PAGE_POINTS]);
         assert_eq!(commit(&sh), state::LIVE);
         assert!(!unsaved(&sh), "refused under torque");
@@ -722,7 +703,10 @@ mod tests {
         let booted = crate::persist::rebooted(&sh);
         assert_eq!(pos_lut_state(&booted), state::IDENTITY);
         sh.with_pos_lut(|k| booted.with_pos_lut(|b| assert_eq!(k, b)));
-        assert_eq!(booted.table.with(|t| t.telemetry.common.status_flags), 0);
+        assert_eq!(
+            booted.table.with_table(|t| t.telemetry.common.status_flags),
+            0
+        );
     }
 
     #[test]
@@ -741,7 +725,7 @@ mod tests {
         store_all(&sh, &mg90_a());
         assert_eq!(commit(&sh), state::LIVE);
         // the stops moved into the table: LIVE falls back
-        sh.table.with_mut(|t| t.calib.pot.raw_max = 3000);
+        sh.table.with_table_mut(|t| t.calib.pot.raw_max = 3000);
         assert_eq!(commit(&sh), state::REJECT_ENDS);
     }
 
@@ -750,7 +734,7 @@ mod tests {
         let sh = servo();
         let k = mg90_a();
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         let mut w = [0; PAGE_POINTS];
         w.copy_from_slice(&k[64..96]);
         command(&sh, 2, cmd::STORE, &w);
@@ -761,13 +745,13 @@ mod tests {
         assert_eq!(window(&sh), [0; PAGE_POINTS], "fetch is not gated");
 
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
         store_all(&sh, &k);
         assert_eq!(commit(&sh), state::LIVE);
         // under torque a live table stands: a refusal never moves what the
         // kernel applies
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         command(&sh, 2, cmd::STORE, &[7; PAGE_POINTS]);
         assert_eq!(pos_lut_state(&sh), state::LIVE);
         sh.with_pos_lut(|a| assert_eq!(a, &k));
@@ -777,7 +761,7 @@ mod tests {
     #[test]
     fn only_a_write_covering_the_command_runs_it() {
         let sh = servo();
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.pos_lut.pos_lut_cmd = cmd::STORE;
             t.control.pos_lut.pos_lut_points[0] = 5;
         });
@@ -800,7 +784,7 @@ mod tests {
         store_all(&sh, &k);
         assert!(!sh.data_job_pending(), "a store posts nothing");
         sh.table
-            .with_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
+            .with_table_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
         sh.pos_lut_after_commit(POS_LUT_CMD, 1);
         assert!(sh.data_job_pending());
         assert_eq!(pos_lut_state(&sh), state::LOADING, "identity until judged");
@@ -812,11 +796,11 @@ mod tests {
         // a STORE behind a posted COMMIT cancels it: loading again, and
         // only the next COMMIT judges the array
         sh.table
-            .with_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
+            .with_table_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
         sh.pos_lut_after_commit(POS_LUT_CMD, 1);
         let mut w = [0; PAGE_POINTS];
         w.copy_from_slice(&k[..PAGE_POINTS]);
-        sh.table.with_mut(|t| {
+        sh.table.with_table_mut(|t| {
             t.control.pos_lut.pos_lut_page = 0;
             t.control.pos_lut.pos_lut_cmd = cmd::STORE;
             t.control.pos_lut.pos_lut_points = w;
@@ -837,12 +821,12 @@ mod tests {
         let k = mg90_a();
         store_all(&sh, &k);
         sh.table
-            .with_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
+            .with_table_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
         sh.pos_lut_after_commit(POS_LUT_CMD, 1);
         let run = sh.data_job_run().expect("posted");
         // torque comes on under the run: what dispatch would have refused
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = true);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = true);
         sh.data_state_after_commit(crate::regions::control::addr::lifecycle::TORQUE_ENABLE, 1);
         assert!(!sh.data_job_publish(run));
         assert_eq!(pos_lut_state(&sh), state::LOADING);
@@ -852,15 +836,15 @@ mod tests {
 
         // the same race on a stop the verdict judges against
         sh.table
-            .with_mut(|t| t.control.lifecycle.torque_enable = false);
+            .with_table_mut(|t| t.control.lifecycle.torque_enable = false);
         sh.data_state_after_commit(crate::regions::control::addr::lifecycle::TORQUE_ENABLE, 1);
         assert!(!sh.data_job_pending(), "a torque write posts nothing");
         store_all(&sh, &k);
         sh.table
-            .with_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
+            .with_table_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
         sh.pos_lut_after_commit(POS_LUT_CMD, 1);
         let run = sh.data_job_run().expect("posted");
-        sh.table.with_mut(|t| t.calib.pot.raw_max = 3000);
+        sh.table.with_table_mut(|t| t.calib.pot.raw_max = 3000);
         sh.data_state_after_commit(crate::regions::calib::addr::pot::RAW_MAX, 2);
         assert!(!sh.data_job_publish(run));
         assert!(sh.data_job_service());
@@ -872,9 +856,10 @@ mod tests {
 
         // a write the verdict does not read leaves the run standing
         store_all(&sh, &k);
-        sh.table.with_mut(|t| t.calib.pot.raw_max = MG90_A_MAX);
         sh.table
-            .with_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
+            .with_table_mut(|t| t.calib.pot.raw_max = MG90_A_MAX);
+        sh.table
+            .with_table_mut(|t| t.control.pos_lut.pos_lut_cmd = cmd::COMMIT);
         sh.pos_lut_after_commit(POS_LUT_CMD, 1);
         let run = sh.data_job_run().expect("posted");
         sh.data_state_after_commit(crate::regions::calib::addr::motor::RECIP_KE_Q610, 2);

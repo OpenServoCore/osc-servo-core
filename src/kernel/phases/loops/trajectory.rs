@@ -14,14 +14,12 @@ use crate::regions::config::{ConfigLoopPosition, ConfigPosSoft};
 /// (goal - theta_ref stays exact).
 const THETA_LIM_CQ16: i32 = 1 << 29;
 
-/// Whole-count goal bound implied by THETA_LIM; the soft limits' table
-/// rule.
-pub const GOAL_LIM_COUNTS: i32 = THETA_LIM_CQ16 >> 16;
+/// The soft limits' table rule: the whole-count goal bound THETA_LIM
+/// implies. `VEL_CAP_CPS` is i16 full scale (fusion OMEGA_LIM convention),
+/// which also keeps v_up + a inside u32 for the decel compare.
+pub use osc_servo_abi::table::config::{GOAL_LIM_COUNTS, VEL_CAP_CPS};
 
-/// omega_ref cap in c/s: i16 full scale (fusion OMEGA_LIM convention); also
-/// keeps v_up + a inside u32 for the decel compare. The table rule on
-/// `speed_ceiling_cps`, and through it on `velocity_limit_cps`.
-pub const VEL_CAP_CPS: u16 = 32767;
+const _: () = assert!(GOAL_LIM_COUNTS == THETA_LIM_CQ16 >> 16);
 
 /// Terminal snap floor: below one accel step of omega and within one whole
 /// count, land exactly instead of creeping forever. Assumes one accel step

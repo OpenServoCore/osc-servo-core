@@ -67,6 +67,26 @@ use crate::pos_lut;
 #[cfg(not(feature = "experiment"))]
 use crate::regions::control::Mode;
 
+/// CONTROL's lifecycle block, one load per field; the skipped bytes read 0.
+#[inline(always)]
+pub(in crate::kernel) fn read_lifecycle(
+    shared: &crate::Shared,
+) -> crate::regions::control::ControlLifecycle {
+    use crate::regions::field::control::lifecycle as f;
+    let t = &shared.table;
+    crate::regions::control::ControlLifecycle {
+        torque_enable: t.get(f::TORQUE_ENABLE),
+        mode: t.get(f::MODE),
+        stall_permit: t.get(f::STALL_PERMIT),
+        goal_duty: t.get(f::GOAL_DUTY),
+        goal_current: t.get(f::GOAL_CURRENT),
+        goal_velocity: t.get(f::GOAL_VELOCITY),
+        goal_position: t.get(f::GOAL_POSITION),
+        bus_deadman_ticks: t.get(f::BUS_DEADMAN_TICKS),
+        ..Default::default()
+    }
+}
+
 /// The linearized pot (pos_lut module), Q4 counts: the one measurement
 /// behind both seeds and the observer, so theta_hat and everything that
 /// reads it (trajectory, position loop, soft limits, stall gates) are in

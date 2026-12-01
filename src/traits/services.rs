@@ -1,9 +1,11 @@
 use osc_protocol::FrameBytes;
-pub use osc_protocol::frame::Reboot;
 use osc_protocol::wire::{MgmtOp, ResultCode};
 
 use crate::BaudRate;
 use crate::tel::Chunks;
+
+/// MGMT REBOOT args at this servo's rates.
+pub type Reboot = osc_protocol::frame::Reboot<BaudRate>;
 
 /// Reply-side runtime failure. Overflow is a sizing bug (reply exceeds the
 /// bus's staging buffer); Busy means a previous reply is still draining.
@@ -17,10 +19,40 @@ pub enum SendError {
 /// derives all wire placement (frame layout, chain slot timing, PAD) from
 /// its cached request state; core hands only result + payload.
 /// `alert` mirrors the device-level alarm state (osc-native sec 5.3 layer 3).
-pub struct Status<'a> {
+pub struct Status {
     pub result: ResultCode,
     pub alert: bool,
-    pub data: &'a [u8],
+    pub data: Payload,
+}
+
+/// A reply's bytes, or one span of a gathered reply: a raw span that can
+/// point into the shared table (`RegisterFile::span`), which another context
+/// stores, so it is read one load per field and never as a slice.
+#[repr(transparent)]
+#[derive(Copy, Clone)]
+pub struct Payload(*const [u8]);
+
+impl Payload {
+    pub const EMPTY: Payload = Payload(&[]);
+
+    /// # Safety
+    ///
+    /// `data` stays readable for its length until the reply that carries
+    /// it is staged, and whatever stores those bytes meanwhile stores whole
+    /// fields.
+    pub const unsafe fn new(data: *const [u8]) -> Self {
+        Payload(data)
+    }
+
+    pub fn as_ptr(self) -> *const [u8] {
+        self.0
+    }
+
+    /// `spans` as the raw spans they hold.
+    pub fn raw(spans: &[Payload]) -> &[*const [u8]] {
+        // SAFETY: `Payload` is `repr(transparent)` over `*const [u8]`.
+        unsafe { &*(spans as *const [Payload] as *const [*const [u8]]) }
+    }
 }
 
 /// A decoded instruction addressed to this servo; addressing and group-op
@@ -84,7 +116,7 @@ pub const GATHER_MAX: usize = 8;
 
 /// Dispatcher-facing reply surface.
 pub trait Reply {
-    fn send_status(&mut self, status: Status<'_>) -> Result<(), SendError>;
+    fn send_status(&mut self, status: Status) -> Result<(), SendError>;
     /// Scattered status (sec 5.2): the payload is `spans` concatenated in order --
     /// the bus copies them once into its snapshot and streams one frame.
     /// `spans` holds at most [`GATHER_MAX`] entries.
@@ -92,7 +124,7 @@ pub trait Reply {
         &mut self,
         result: ResultCode,
         alert: bool,
-        spans: &[&[u8]],
+        spans: &[Payload],
     ) -> Result<(), SendError>;
     /// Deferred ID change -- applies after the in-flight TX completes.
     fn stage_id(&mut self, id: u8);
@@ -106,7 +138,7 @@ pub trait Reply {
     /// TEL burst arm, fired once per commit that wrote `tel_count`: stream
     /// `count` rows of `chunks` as `Stream` status frames once the line is
     /// host-silent. `count` 0 disarms (the dispatcher passes 0 for chunks
-    /// that are no row, `Chunks::valid`), and so does a line not at
+    /// that are no row, `RowCheck::valid`), and so does a line not at
     /// `tel::BAUD`. The bus zeroes `tel_count` once the arm ends: refused,
     /// its lend dropped, or its LAST frame out (protocol sec 5.6).
     fn tel_arm(&mut self, chunks: Chunks, count: u16);

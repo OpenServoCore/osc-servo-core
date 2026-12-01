@@ -5,12 +5,12 @@ use super::loops::current;
 use super::loops::faults::{self, FaultLatch};
 #[cfg(feature = "loop-margin")]
 use super::loops::limits;
+use crate::Shared;
 use crate::kernel::config::{KernelConfig, belt};
 use crate::pos_lut;
 #[cfg(feature = "loop-margin")]
 use crate::regions::control::ControlInject;
 use crate::regions::control::{ControlLifecycle, Mode};
-use crate::{RegionStorageRaw, Shared};
 
 /// One read of CONTROL.
 #[derive(Copy, Clone, Default)]
@@ -24,22 +24,16 @@ pub struct Control {
 
 impl Control {
     pub fn read(shared: &Shared) -> Self {
-        let p = shared.table.region_ptr();
-        // SAFETY: reads of transport-owned regions - raw-pointer volatile
-        // block copies, no `&T` formed, aligned repr(C) blocks inside the
-        // static table (single-writer contract on `Kernel`).
-        let (life, pos_lut_state) = unsafe {
-            (
-                (&raw const (*p).control.lifecycle).read_volatile(),
-                (&raw const (*p).control.pos_lut.pos_lut_state).read_volatile(),
-            )
-        };
+        use crate::regions::field::control as f;
+        let t = &shared.table;
         Self {
-            life,
-            lut_live: pos_lut_state == pos_lut::state::LIVE,
-            // SAFETY: as above.
+            life: super::read_lifecycle(shared),
+            lut_live: t.get(f::pos_lut::POS_LUT_STATE) == pos_lut::state::LIVE,
             #[cfg(feature = "loop-margin")]
-            inject: unsafe { (&raw const (*p).control.inject).read_volatile() },
+            inject: ControlInject {
+                bench_inject_accel_q88: t.get(f::inject::BENCH_INJECT_ACCEL_Q88),
+                bench_inject_half_periods: t.get(f::inject::BENCH_INJECT_HALF_PERIODS),
+            },
         }
     }
 }

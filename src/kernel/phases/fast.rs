@@ -12,6 +12,7 @@ use super::loops::duty_limit::DutyLimiter;
 use super::loops::faults::{self, FaultLatch, OcDetector};
 #[cfg(not(feature = "experiment"))]
 use super::loops::limits::IBand;
+use crate::Shared;
 #[cfg(not(feature = "experiment"))]
 use crate::estimator::BemfObs;
 use crate::estimator::bias::Zero;
@@ -22,7 +23,6 @@ use crate::kernel::config::KernelConfig;
 use crate::math::sat_clamp;
 use crate::regions::telemetry::tick_flag;
 use crate::traits::MotorCmd;
-use crate::{RegionStorageRaw, Shared};
 
 /// What the drive does until the medium half commands otherwise.
 #[derive(Copy, Clone, Default)]
@@ -437,16 +437,12 @@ impl Fast {
         let flags = (tick_flag::I_VALID * m.i_meas.is_some() as u16)
             | (tick_flag::FAULT * (faults.mask() != 0) as u16)
             | (tick_flag::V_VALID * vdiff.is_some() as u16);
-        let p = shared.table.region_ptr();
-        // SAFETY: sole-telemetry-writer contract (`Kernel` doc); volatile
-        // per-field stores, ordered ahead of the row's copy.
-        unsafe {
-            let t = &raw mut (*p).telemetry.tick;
-            (&raw mut (*t).i_tick_counts).write_volatile(seen.i_meas_last);
-            (&raw mut (*t).vdiff_counts).write_volatile(self.vdiff_last);
-            (&raw mut (*t).duty_ticks).write_volatile(duty);
-            (&raw mut (*t).tick_flags).write_volatile(flags);
-        }
+        use crate::regions::field::telemetry::tick as f;
+        let t = &shared.table;
+        t.set(f::I_TICK_COUNTS, seen.i_meas_last);
+        t.set(f::VDIFF_COUNTS, self.vdiff_last);
+        t.set(f::DUTY_TICKS, duty);
+        t.set(f::TICK_FLAGS, flags);
     }
 
     /// The motor command for this tick: the fault latch gates, then the
