@@ -102,7 +102,6 @@ impl Medium {
     /// TEL burst streams this tick, which holds the dead-man at CONTROL.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    #[rustc_align(4)]
     pub fn step(
         &mut self,
         k: u8,

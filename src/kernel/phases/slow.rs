@@ -71,7 +71,6 @@ impl Medium {
     /// new `r_q12`. Out of line: one copy behind both, which keep their
     /// shape.
     #[inline(never)]
-    #[rustc_align(4)]
     pub(in crate::kernel) fn r_hat(
         &mut self,
         cfg: &KernelConfig,

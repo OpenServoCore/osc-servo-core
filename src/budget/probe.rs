@@ -429,7 +429,6 @@ impl KernelProbe {
     }
 
     #[inline(never)]
-    #[rustc_align(4)]
     fn event_tick(
         &mut self,
         body: u32,

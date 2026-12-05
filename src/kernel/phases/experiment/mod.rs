@@ -75,7 +75,6 @@ impl Medium {
     /// RAIL: the dead-man's period (`Deadman::step`). Out of line, so the
     /// tick body keeps its shape.
     #[inline(never)]
-    #[rustc_align(4)]
     pub(in crate::kernel) fn deadman(&mut self, streaming: bool, faults: &mut FaultLatch) {
         let life = &self.life;
         self.deadman.step(

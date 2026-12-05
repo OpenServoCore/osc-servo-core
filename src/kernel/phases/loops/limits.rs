@@ -41,7 +41,6 @@ const RAIL_SHIFT: u32 = 8;
 /// since the chip has no count-leading-zeros and LLVM's inline sequence
 /// is ~40 instructions per site.
 #[inline(never)]
-#[rustc_align(4)]
 fn floor_log2(mut x: u32) -> u32 {
     let mut k = 0;
     let mut s = 16;

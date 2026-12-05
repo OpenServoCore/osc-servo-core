@@ -20,7 +20,6 @@ impl Medium {
     /// sample, the thrown hold's rest. Returns the step's "the TX lane
     /// holds": always.
     #[inline(never)]
-    #[rustc_align(4)]
     pub(in crate::kernel) fn trajectory(
         &mut self,
         cfg: &KernelConfig,

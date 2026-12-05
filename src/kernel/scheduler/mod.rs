@@ -135,7 +135,6 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
     /// (the first tick only) the next even count differs from it and takes
     /// again.
     #[inline(never)]
-    #[rustc_align(4)]
     fn take_config(&mut self, shared: &Shared) {
         self.config_seq = shared.config_seq();
         // the count load stays ahead of the field reads
@@ -159,7 +158,6 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
     /// rail clamp and the window term on it. Out of line, so the tick body
     /// keeps its shape.
     #[inline(never)]
-    #[rustc_align(4)]
     fn configure(&mut self, shared: &Shared) {
         self.cfg.load_floors(shared, &self.timing);
         shared.table.set(
@@ -181,7 +179,6 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
     /// tick vector is live, so no tick carries it; a kernel ticked unbooted
     /// boots on its first tick, after the write and the frame.
     #[inline(never)]
-    #[rustc_align(4)]
     pub fn boot(&mut self, shared: &Shared) {
         self.configure(shared);
         #[cfg(not(feature = "experiment"))]
@@ -311,7 +308,6 @@ impl<I: ControlIo, T: TelStream> Kernel<I, T> {
     /// and publishes, and the drive goes off now, not at the next write,
     /// and stays off.
     #[inline(never)]
-    #[rustc_align(4)]
     fn sensor_lost(&mut self, shared: &Shared) {
         self.faults
             .raise(faults::FaultFlags::SENSOR, faults::FaultCode::Sensor);
