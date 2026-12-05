@@ -91,8 +91,9 @@ pub const EVENT_REGIMES: usize = Regime::EVENT_ROWS.len();
 ///
 /// M, every gated window's ticks by drive arm, the TEL windows' plain
 /// ticks among them, a closing tick booked apart, three runs of the
-/// budgets hardware test (timing-pass) on a `build-image.sh` bench
-/// image of this stack, which carries the window-current work, so each
+/// budgets hardware test (timing-pass) on an osc-dev-v006
+/// `build-image.sh` bench image of this stack, which carries the
+/// window-current work, so each
 /// cell upper-bounds the kernels below it: Open over the Open ticks,
 /// Closed over the Closed ticks, OpenLoop over the openloop window's
 /// OpenLoop ticks. That window's sweep drives a window over the board's
@@ -472,8 +473,8 @@ impl Body {
 ///
 /// M, each body's net maximum over every gated window, a 1M window's
 /// Deadline less [`spin_extra`]. BreakWake and Deadline: fixa-step1, 2 runs
-/// of the budgets hardware test on a `build-image.sh` bench image
-/// of the break-stamp framer, BreakWake 1052 (TEL still and TEL stepping),
+/// of the budgets hardware test on an osc-dev-v006 `build-image.sh` bench
+/// image of the break-stamp framer, BreakWake 1052 (TEL still and TEL stepping),
 /// Deadline 5635 (the goal WRITE at 1M); the measured Deadline holds
 /// [`BUS_TOUCH`] and [`COMMIT_TOUCH`]. TxDone: r3-refill, 3 runs, 305
 /// (stepping).
@@ -491,8 +492,8 @@ pub const fn body(b: Body) -> u32 {
 /// bodies), the same spin rule. BreakWake and Deadline: fixa-step1, the
 /// same 2 runs, BreakWake 854 (openloop), Deadline 4249 (the goal WRITE),
 /// the touches held as the maximum's. TxDone: r3-refill, 261 (ping 1M) on
-/// a build-image.sh image: cargo hashes the path of every path dependency
-/// into the crate metadata, so the release layout links the ISR bodies in
+/// an osc-dev-v006 build-image.sh image: cargo hashes the path of every
+/// path dependency into the crate metadata, so the release layout links the ISR bodies in
 /// another function order than a checkout build, and the checkout's 243
 /// (stepping) does not transfer.
 pub const fn body_mean(b: Body) -> u32 {

@@ -1,9 +1,14 @@
 # Changelog
 
-## 0.2.1 (unreleased)
+## 0.2.1 - unreleased
 
-The first release as its own repository. The crate version is the firmware version: its major and minor name the control-table layout of osc-servo-abi.
+This is the first release. The crate version is the firmware version. Its major and minor equal the control-table layout version that osc-servo-abi names.
 
-- The kernel tick, the loops, the estimators, the protections, the bus services and the budget table.
-- The `log` module, the logging facade the other firmware crates re-export.
+- The kernel tick and its static schedule, with the budget table of its costs.
+- The current, velocity and position loops, the trajectory generator and the limits.
+- The estimators: back-EMF speed, the potentiometer observer, the speed blend, the winding temperature and the supply.
+- The protections and fault latch, and the bus dead-man.
+- The bus services: dispatch of control-table requests, persistence of the saved images and the telemetry source.
+- The `log` module, the logging facade that osc-servo-drivers and osc-servo-ch32 re-export.
+- Features `experiment`, `loop-margin`, `log` and `defmt`.
 - The kernel and control theory documents, in the `docs` folder.
