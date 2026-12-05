@@ -85,7 +85,7 @@ impl PendingWrite {
 }
 
 /// Stateless single-shot dispatcher. Holds only borrowed shared state, the
-/// HOLD-write staging buffer, and the pending-write slot -- no per-frame
+/// HOLD-write staging buffer, and the pending-write slot - no per-frame
 /// reassembly; each [`Dispatch::dispatch`] call carries its whole payload.
 pub struct Dispatcher<'a> {
     shared: &'a Shared,
@@ -109,7 +109,7 @@ impl<'a> Dispatcher<'a> {
     /// Discard a pending write left dangling by a frame that died before its
     /// CRC verdict (the bus has no dispatcher in the break ISR, so cleanup is
     /// lazy). MUST run before any path that reads the staging buffer from the
-    /// zero watermark -- otherwise a real COMMIT would apply the phantom bytes.
+    /// zero watermark - otherwise a real COMMIT would apply the phantom bytes.
     fn revert_dangling(&mut self) {
         if let PendingWrite::Held { snap } = self.pending.take() {
             self.staged.revert_to(&snap);
@@ -135,7 +135,7 @@ impl Dispatch for Dispatcher<'_> {
         reply: &mut R,
     ) -> Dispatched {
         // A prior frame that died without its verdict left a dangling pending
-        // write -- drop it here (see revert_dangling) before this frame reads
+        // write - drop it here (see revert_dangling) before this frame reads
         // or stages anything.
         self.revert_dangling();
         let alert = self.alert();
@@ -168,7 +168,7 @@ impl Dispatch for Dispatcher<'_> {
                 Dispatched::Done
             }
             // protocol sec 8.3: broadcast-only (decode enforces), so no ack precedes the
-            // train -- an ack's own break would count as a ruler mark.
+            // train - an ack's own break would count as a ruler mark.
             Request::Calibrate { gap_us, gaps } => {
                 reply.begin_clock_cal(gap_us, gaps);
                 Dispatched::Done
@@ -246,7 +246,7 @@ impl Dispatcher<'_> {
     }
 
     fn send<R: Reply>(reply: &mut R, status: Status) {
-        // TX overflow is a sizing bug, not a runtime error -- bench telemetry
+        // TX overflow is a sizing bug, not a runtime error - bench telemetry
         // catches it at integration.
         let _ = reply.send_status(status);
     }
@@ -551,7 +551,7 @@ impl Dispatcher<'_> {
     }
 
     /// protocol sec 8.2 ENUM: reply with the full UID iff ours begins with the queried
-    /// prefix. A mismatch stays silent -- on the broadcast wire, silence and
+    /// prefix. A mismatch stays silent - on the broadcast wire, silence and
     /// collision garbage are the host's two tree-descent signals, and a nack
     /// would only manufacture collisions.
     fn enumerate<R: Reply>(
@@ -581,7 +581,7 @@ impl Dispatcher<'_> {
         );
     }
 
-    /// protocol sec 8.2 ASSIGN: the servo whose UID matches takes the id -- applied
+    /// protocol sec 8.2 ASSIGN: the servo whose UID matches takes the id - applied
     /// immediately (`set_id`, not the deferred `stage_id`) so the ack leaves
     /// from the new id, and mirrored into the config ID register so a later
     /// SAVE persists it (volatile until then). Non-matching servos stay
@@ -629,7 +629,7 @@ impl Dispatcher<'_> {
         }
     }
 
-    /// protocol sec 8.4 SAVE -- the only flash-touching operation. Torque gates it (the
+    /// protocol sec 8.4 SAVE - the only flash-touching operation. Torque gates it (the
     /// ms-scale program stall is the mid-motion hazard, not the data), and
     /// the ack leaves AFTER the store returns: ack == durable, and a failed
     /// program surfaces as `hardware` instead of a lie. A posted data job
@@ -660,13 +660,13 @@ impl Dispatcher<'_> {
         Self::ack_code(alert, ctx, code, reply);
     }
 
-    /// Stream the persisted regions into the store -- the slices borrow the
+    /// Stream the persisted regions into the store - the slices borrow the
     /// table in place (no staging copy); blocking for the erase +
     /// program duration.
     fn persist_table(&self) -> Result<(), StoreError> {
         let store = self.shared.store().ok_or(StoreError)?;
         self.shared.table.zero_reserved_persistent();
-        // Bounded by the region consts -- the reads cannot fail; the fallback
+        // Bounded by the region consts - the reads cannot fail; the fallback
         // keeps the no-panic contract.
         // SAFETY: SAVE runs in bus dispatch, the only context that stores
         // CONFIG, PROFILE and CALIB after boot, and the slices end with
@@ -702,7 +702,7 @@ impl Dispatcher<'_> {
     }
 
     /// protocol sec 8.5 FACTORY: wipe both saved slots, ack, then stage the reboot that
-    /// re-seeds board defaults -- the erased store IS the factory state.
+    /// re-seeds board defaults - the erased store IS the factory state.
     /// Same torque gate as SAVE (erase is the same stall class, and it ends
     /// in a reboot); a failed wipe nacks `hardware` and does NOT reboot.
     fn factory<R: Reply>(&mut self, alert: bool, ctx: &RequestCtx, reply: &mut R) {

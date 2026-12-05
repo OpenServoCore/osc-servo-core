@@ -34,11 +34,11 @@ pub struct Shared {
     /// not taken. Dispatch is the sole writer.
     config_seq: AtomicU8,
     /// The factory UID, silicon ID zero-padded to the 16-byte wire field
-    /// (protocol sec 8.2) -- internal identity, not a table register; MGMT ENUM
+    /// (protocol sec 8.2) - internal identity, not a table register; MGMT ENUM
     /// is its only wire reader.
     uid: SyncUnsafeCell<[u8; UID_LEN]>,
     /// The protocol sec 8.4 persistence store; MGMT SAVE/FACTORY are its only callers
-    /// (cold path -- `dyn` costs nothing that matters here).
+    /// (cold path - `dyn` costs nothing that matters here).
     store: SyncUnsafeCell<Option<&'static dyn ConfigStore>>,
     /// The position table (`pos_lut` module), all-zero = identity; the CONTROL
     /// window loads it a page at a time. Boot, then the bus dispatcher
@@ -229,7 +229,7 @@ impl Shared {
     /// Seed the ESIG-derived UID. Bringup-only, pre-IRQ; sole writer (the
     /// `seed_config_defaults` contract).
     pub fn seed_uid(&self, uid: [u8; UID_LEN]) {
-        // SAFETY: see fn doc -- no reader exists before IRQs enable.
+        // SAFETY: see fn doc - no reader exists before IRQs enable.
         unsafe { *self.uid.get() = uid };
     }
 
@@ -242,7 +242,7 @@ impl Shared {
     /// Seed the persistence store. Bringup-only, pre-IRQ; sole writer (the
     /// `seed_config_defaults` contract).
     pub fn seed_store(&self, store: &'static dyn ConfigStore) {
-        // SAFETY: see fn doc -- no reader exists before IRQs enable.
+        // SAFETY: see fn doc - no reader exists before IRQs enable.
         unsafe { *self.store.get() = Some(store) };
     }
 

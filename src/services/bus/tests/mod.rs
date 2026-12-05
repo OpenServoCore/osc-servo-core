@@ -30,7 +30,7 @@ struct FakeReply {
     /// Span count of the last `send_status_gather` (0 = none seen).
     gather_spans: usize,
     staged_id: Option<u8>,
-    /// `set_id` value, plus the send count at that instant -- ASSIGN must
+    /// `set_id` value, plus the send count at that instant - ASSIGN must
     /// apply the id BEFORE its ack so the ack leaves from the new id (protocol sec 8.2).
     set_id: Option<(u8, usize)>,
     staged_baud: Option<BaudRate>,
@@ -133,7 +133,7 @@ impl Reply for FakeReply {
     }
 }
 
-/// Dispatch one request and deliver a PASS verdict -- the common whole-exchange
+/// Dispatch one request and deliver a PASS verdict - the common whole-exchange
 /// shape (dispatch stages effects; the verdict commit promotes a staged table
 /// effect, exactly as the bus does after a clean CRC).
 fn go(shared: &Shared, staged: &mut StagedWrites, req: Request<'_>, may_reply: bool) -> FakeReply {
@@ -215,7 +215,7 @@ fn read_count_zero_rejects_range() {
 
 #[test]
 fn read_odd_addr_serves_bytes() {
-    // protocol sec 4: any read address is legal -- odd-addressed spans stage through the
+    // protocol sec 4: any read address is legal - odd-addressed spans stage through the
     // chip CRC provider's copy path; dispatch is parity-blind.
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
@@ -407,7 +407,7 @@ fn write_acks_ok_and_mutates() {
 fn write_validation_reject_maps_to_validation() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    // 2 is outside a bool field's allowed {0, 1} -- a field-rule rejection.
+    // 2 is outside a bool field's allowed {0, 1} - a field-rule rejection.
     let reply = go(
         &shared,
         &mut staged,
@@ -486,7 +486,7 @@ fn the_current_terms_are_refused_over_their_bound() {
 }
 
 /// osc separates write from persistence (protocol sec 8.4): config writes are never
-/// torque-gated -- only MGMT SAVE is.
+/// torque-gated - only MGMT SAVE is.
 #[test]
 fn write_config_allowed_with_torque_on() {
     use crate::regions::config::addr::common::ID;
@@ -1199,7 +1199,7 @@ fn assign_matching_uid_sets_id_before_ack() {
     // already leaves from the new id (protocol sec 8.2).
     assert_eq!(reply.set_id, Some((42, 0)));
     assert_eq!(reply.staged_id, None, "immediate, not deferred");
-    // Mirrored into the config table so a later SAVE persists it -- which
+    // Mirrored into the config table so a later SAVE persists it - which
     // also marks modified-since-save (protocol sec 8.4).
     assert_eq!(shared.table.with_table(|t| t.config.common.id), 42);
     assert_eq!(dirty(&shared), 1);
@@ -1315,7 +1315,7 @@ fn write(addr: u16, data: &[u8], hold: bool) -> Request<'_> {
     }
 }
 
-/// A fresh dispatcher over the same session-owned `staged` + `pending` --
+/// A fresh dispatcher over the same session-owned `staged` + `pending` -
 /// mirrors the bus rebuilding one per wake.
 fn disp<'a>(
     shared: &'a Shared,
@@ -1339,7 +1339,7 @@ fn write_stages_then_commit_applies() {
     );
     assert!(matches!(out, Dispatched::Pending));
     assert_eq!(reply.last().result, ResultCode::Ok);
-    // Staged only -- the live table is untouched until the verdict commits.
+    // Staged only - the live table is untouched until the verdict commits.
     assert!(
         !shared
             .table
@@ -1375,7 +1375,7 @@ fn write_reverts_on_fail_verdict() {
     );
     assert!(matches!(out, Dispatched::Pending));
 
-    // CRC failed: revert -- the table and staging are byte-identical to before.
+    // CRC failed: revert - the table and staging are byte-identical to before.
     disp(&shared, &mut staged, &mut pending).revert();
     assert!(pending.is_idle());
     assert!(staged.is_empty());
@@ -1434,7 +1434,7 @@ fn held_write_staging_full_nacks_busy_nothing_staged() {
         &mut reply,
     );
     assert!(matches!(out, Dispatched::Done));
-    // Held entries filled the buffer -- a COMMIT drains it, so Busy is honest.
+    // Held entries filled the buffer - a COMMIT drains it, so Busy is honest.
     assert_eq!(reply.last().result, ResultCode::Busy);
     assert!(pending.is_idle());
     // Nothing staged on top: only the pre-existing filler entries remain.
@@ -1521,7 +1521,7 @@ fn real_commit_after_dangling_write_applies_only_held_entries() {
     );
     // SAFETY: the request bytes outlive the verdict.
     unsafe { disp(&shared, &mut staged, &mut pending).commit(&mut reply) };
-    // A write on top stages goal_velocity, then dies (dangling -- no verdict).
+    // A write on top stages goal_velocity, then dies (dangling - no verdict).
     let gv = 5i32.to_le_bytes();
     disp(&shared, &mut staged, &mut pending).dispatch(
         &write(GOAL_VELOCITY, &gv, false),
@@ -1531,7 +1531,7 @@ fn real_commit_after_dangling_write_applies_only_held_entries() {
     assert!(!pending.is_idle());
 
     // Real COMMIT auto-reverts the dangling write, then applies only the held
-    // torque_enable -- the phantom goal_velocity is gone.
+    // torque_enable - the phantom goal_velocity is gone.
     disp(&shared, &mut staged, &mut pending).dispatch(
         &Request::Commit,
         RequestCtx { may_reply: true },
@@ -1605,7 +1605,7 @@ fn hooks_fire_on_write_commit() {
         RequestCtx { may_reply: true },
         &mut reply,
     );
-    // Hooks are deferred to the verdict -- nothing staged through the reply yet.
+    // Hooks are deferred to the verdict - nothing staged through the reply yet.
     assert_eq!(reply.staged_id, None);
 
     // SAFETY: the request bytes outlive the verdict.
