@@ -521,22 +521,20 @@ Flash is fetched one aligned 4-byte word per 3 HCLK at 48 MHz, with no cache. Ev
 - A provably redundant check on a hot path may be removed with its safety argument and a test pinning the invariant. Firmware never panics.
 - No dynamic dispatch and no run-time-costly layers on hot paths.
 
-### 8.3 Hot function alignment
+### 8.3 Alignment
 
-> **Every out-of-line hot function carries `#[rustc_align(4)]`.**
+> **Hot entries sit at 0 mod 4.**
 
-Hot means the tick interrupt and its callees, the bus vector bodies, the bus frame path and the TEL lane. The pin applies whether or not the function is aligned in the current build. A change that adds hot code adds the attribute too. The board app builds with `-align-all-nofallthru-blocks=2` and `-align-all-functions=2` (the `osc-dev-v006-app` profile in `osc-dev-v006 firmware/Cargo.toml`). The five interrupt bodies share one `.trap.rust` section and each carries its own pin.
+Hot means the tick interrupt and its callees, the bus vector bodies, the bus frame path and the TEL lane. The board app builds with `-align-all-nofallthru-blocks=2` and `-align-all-functions=2` (the `osc-dev-v006-app` profile in `osc-dev-v006 firmware/Cargo.toml`). Thus every function entry, and every block that its layout predecessor does not fall into, starts at 0 mod 4.
 
-### 8.4 Guards
+### 8.4 Image properties
 
-Codegen checks on the linked image test the rules below. Developers run the checks on the release and bench images. The checks are not in any repository and not in CI ([v006-performance.md sec 8.2](https://github.com/OpenServoCore/osc-servo-ch32/blob/main/docs/v006-performance.md#82-static)).
+The linked servo image has these properties:
 
-| Rule | Guard |
-| --- | --- |
-| Hot entries at 0 mod 4 | alignment check |
-| No soft div, mod or mul, no 64-bit arithmetic | soft-arithmetic check |
-| The mem routines are tinymem's. No hot function calls one but those the check allows, and no `memchr` is linked | mem-routine check |
-| No code in RAM | review |
+- Hot entries at 0 mod 4 ([sec 8.3](#83-alignment)).
+- No soft division, modulo or multiplication routine, and no 64-bit arithmetic routine.
+- The mem routines are tinymem's, and no `memchr` is linked. Hot functions use the forms below instead of mem routine calls. Each of the few calls left on hot functions is kept on purpose, for its own reason.
+- No code in RAM ([sec 8.5](#85-nothing-runs-from-ram)).
 
 Copies on a hot function ([v006-performance.md sec 5](https://github.com/OpenServoCore/osc-servo-ch32/blob/main/docs/v006-performance.md#5-mem-routines)):
 
@@ -545,7 +543,7 @@ Copies on a hot function ([v006-performance.md sec 5](https://github.com/OpenSer
 - zero fills fully overwritten before use: `MaybeUninit`;
 - implicit calls (struct moves, array zeroing, `copy_from_slice`, `fill`, `==` on arrays) count too.
 
-Off the hot list the plain forms are the rule. With tinymem linked, they are calls to small routines. The adapter keeps compiler_builtins' routines and is not under the mem-routine check.
+Off the hot path the plain forms are the rule. With tinymem linked, they are calls to small routines. The USB adapter's image keeps compiler_builtins' routines.
 
 ### 8.5 Nothing runs from RAM
 
