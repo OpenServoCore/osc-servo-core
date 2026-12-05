@@ -2,8 +2,8 @@
 //! intervals of 16 raw counts, 257 i16 corrections against the identity
 //! ramp (point k at raw k * 16, the last fixed 0). All-zero is the identity.
 //! The output is linearized counts in Q4 (`raw << 4` at identity, `raw +
-//! c[k]` at a point), so counts stay counts downstream. `notebooks/oscnb/
-//! poslut.py` mirrors `index`, `interp_q4` and `validate` bit for bit; the
+//! c[k]` at a point), so counts stay counts downstream. The notebooks'
+//! `oscnb/poslut.py` mirrors `index`, `interp_q4` and `validate` bit for bit; the
 //! mg90-a test below pins the two against each other.
 //!
 //! The table lives in `Shared` RAM behind a paged window in CONTROL

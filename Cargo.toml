@@ -1,31 +1,32 @@
 [package]
 name    = "osc-servo-core"
 version = "0.2.1"
-edition.workspace = true
-license.workspace = true
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The OpenServoCore servo kernel: control loops, estimators, protections, the control-table services and the tick scheduler, free of any chip."
+repository  = "https://github.com/OpenServoCore/osc-servo-core"
+readme      = "README.md"
 
 [dependencies]
-heapless.workspace         = true
-bbqueue.workspace          = true
-portable-atomic.workspace  = true
-critical-section.workspace = true
-# defmt's macros expand to absolute `::defmt::` paths, so a crate that *invokes*
-# a defmt log macro needs its own dep (osc-log re-exports, but the expansion is
-# resolved here). See osc-log.
+heapless                   = "0.9"
+bbqueue                    = "0.7"
+portable-atomic            = { version = "1", default-features = false }
+critical-section           = "1.2"
+# The backends of the `log` module.
 defmt = { version = "1", optional = true }
+log   = { version = "0.4", optional = true }
 
-osc-log.workspace       = true
-osc-protocol.workspace  = true
-control-table.workspace = true
-osc-servo-abi.workspace = true
+osc-protocol            = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
+control-table           = { git = "https://github.com/OpenServoCore/control-table", branch = "main" }
+osc-servo-abi           = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 
 [dev-dependencies]
-crc = { workspace = true }
+crc = { version = "3", default-features = false }
 
 [features]
 default = []
-defmt   = ["dep:defmt", "osc-log/defmt", "control-table/defmt"]
-log     = ["osc-log/log"]
+defmt   = ["dep:defmt", "control-table/defmt"]
+log     = ["dep:log"]
 # The experiment image (kernel sec 2.7): OpenLoop alone, the trip and the
 # bus dead-man its protections; the loops and estimators compile out.
 experiment = []

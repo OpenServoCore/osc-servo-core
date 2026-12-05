@@ -91,7 +91,7 @@ pub const EVENT_REGIMES: usize = Regime::EVENT_ROWS.len();
 ///
 /// M, every gated window's ticks by drive arm, the TEL windows' plain
 /// ticks among them, a closing tick booked apart, three runs of the
-/// budgets hardware test (timing-pass) on a `scripts/build-image.sh` bench
+/// budgets hardware test (timing-pass) on a `build-image.sh` bench
 /// image of this stack, which carries the window-current work, so each
 /// cell upper-bounds the kernels below it: Open over the Open ticks,
 /// Closed over the Closed ticks, OpenLoop over the openloop window's
@@ -472,7 +472,7 @@ impl Body {
 ///
 /// M, each body's net maximum over every gated window, a 1M window's
 /// Deadline less [`spin_extra`]. BreakWake and Deadline: fixa-step1, 2 runs
-/// of the budgets hardware test on a `scripts/build-image.sh` bench image
+/// of the budgets hardware test on a `build-image.sh` bench image
 /// of the break-stamp framer, BreakWake 1052 (TEL still and TEL stepping),
 /// Deadline 5635 (the goal WRITE at 1M); the measured Deadline holds
 /// [`BUS_TOUCH`] and [`COMMIT_TOUCH`]. TxDone: r3-refill, 3 runs, 305

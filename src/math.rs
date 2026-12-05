@@ -1,8 +1,7 @@
 //! Fixed-point primitives. Every widening multiply in the kernel funnels
 //! through here - a single fix point if codegen regresses. On rv32ec+Zmmul
 //! LLVM lowers the extended 32x32 products to inline mul+mulh and the
-//! constant 64-bit shifts to short register-pair sequences (no __muldi3);
-//! check-soft-arith.sh is the CI backstop.
+//! constant 64-bit shifts to short register-pair sequences (no __muldi3).
 
 /// `(a * b) >> k` via an i64 widening product. Arithmetic shift: truncates
 /// toward negative infinity, so `q_mul(-3, 1, 1) == -2` while
@@ -133,7 +132,7 @@ pub fn recip_div(num: u32, d: u32) -> u32 {
     r = q_mul_u(r, (2u32 << 30) - q_mul_u(r, dn, 32), 30);
     // num/d = num*r >> (62-n), split as (>> 32) then (>> 30-n): identical
     // bits, but the u64 shift stays constant and the variable shift is u32 -
-    // a variable 64-bit shift is soft on rv32ec (check-soft-arith.sh bans it)
+    // a variable 64-bit shift is soft on rv32ec
     let p = num as u64 * r as u64;
     ((p >> 32) as u32) >> (30 - n)
 }
