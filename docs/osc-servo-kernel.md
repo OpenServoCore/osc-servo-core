@@ -538,7 +538,7 @@ Hot means the tick interrupt and its callees, the bus vector bodies, the bus fra
 
 Copies on a hot function ([v006-performance.md sec 5](https://github.com/OpenServoCore/osc-servo-ch32/blob/main/docs/v006-performance.md#5-mem-routines)):
 
-- short copies of a run-time count: tinyslice's capped copy, no loop and no call;
+- short copies of a run-time count: a capped copy written out, no loop and no call;
 - small fixed-size copies: typed word loads and stores, or an inlined copy not lowered to a call;
 - zero fills fully overwritten before use: `MaybeUninit`;
 - implicit calls (struct moves, array zeroing, `copy_from_slice`, `fill`, `==` on arrays) count too.

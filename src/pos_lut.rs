@@ -147,7 +147,7 @@ impl Reject {
 #[inline(never)]
 pub fn verdict(points: &[i16; POINTS], raw_min: u16, raw_max: u16) -> u8 {
     match validate(points, raw_min, raw_max) {
-        Ok(()) if !tinyslice::all_eq(points, 0) => state::LIVE,
+        Ok(()) if points.iter().any(|&p| p != 0) => state::LIVE,
         Ok(()) => state::IDENTITY,
         Err(r) => r.state(),
     }

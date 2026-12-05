@@ -18,7 +18,6 @@ osc-log.workspace       = true
 osc-protocol.workspace  = true
 control-table.workspace = true
 osc-servo-abi.workspace = true
-tinyslice.workspace     = true
 
 [dev-dependencies]
 crc = { workspace = true }
