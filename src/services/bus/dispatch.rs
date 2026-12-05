@@ -597,7 +597,7 @@ impl Dispatcher<'_> {
         if uid != FrameBytes::from(&self.shared.uid()[..]) {
             return;
         }
-        if Id::try_unicast(new_id).is_none() {
+        if Id::try_unicast(new_id).is_err() {
             let e = Error::Validation(control_table::ValidationKind::Compare);
             return Self::ack(alert, ctx, Err(e), reply);
         }
@@ -694,7 +694,7 @@ impl Dispatcher<'_> {
     /// required args; without them the REBOOT nacks `range` and the servo
     /// stays up.
     fn reboot<R: Reply>(&mut self, alert: bool, ctx: &RequestCtx, args: FrameBytes, reply: &mut R) {
-        let Some(reboot) = Reboot::parse(args) else {
+        let Ok(reboot) = Reboot::parse(args) else {
             return Self::ack_code(alert, ctx, ResultCode::Range, reply);
         };
         Self::ack(alert, ctx, Ok(()), reply);
