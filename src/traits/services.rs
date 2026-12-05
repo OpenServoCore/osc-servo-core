@@ -87,7 +87,7 @@ pub enum Request<'a> {
         new_id: u8,
     },
     /// MGMT CAL (protocol sec 8.3, broadcast-only): `gaps + 1` bare breaks spaced
-    /// `gap_us` apart follow this frame -- the host-crystal ruler the bus
+    /// `gap_us` apart follow this frame - the host-crystal ruler the bus
     /// measures its clock against.
     Calibrate {
         gap_us: u16,
@@ -110,14 +110,14 @@ pub struct RequestCtx {
     pub may_reply: bool,
 }
 
-/// Max spans per gathered status -- mirrors the profile region's slot width
+/// Max spans per gathered status - mirrors the profile region's slot width
 /// (`regions::profile::SPANS_PER_SLOT`).
 pub const GATHER_MAX: usize = 8;
 
 /// Dispatcher-facing reply surface.
 pub trait Reply {
     fn send_status(&mut self, status: Status) -> Result<(), SendError>;
-    /// Scattered status (protocol sec 4.2): the payload is `spans` concatenated in order --
+    /// Scattered status (protocol sec 4.2): the payload is `spans` concatenated in order -
     /// the bus copies them once into its snapshot and streams one frame.
     /// `spans` holds at most [`GATHER_MAX`] entries.
     fn send_status_gather(
@@ -126,12 +126,12 @@ pub trait Reply {
         alert: bool,
         spans: &[Payload],
     ) -> Result<(), SendError>;
-    /// Deferred ID change -- applies after the in-flight TX completes.
+    /// Deferred ID change - applies after the in-flight TX completes.
     fn stage_id(&mut self, id: u8);
-    /// Immediate ID change -- a status staged after this call already carries
+    /// Immediate ID change - a status staged after this call already carries
     /// the new id (the ASSIGN ack leaves from it, protocol sec 8.2).
     fn set_id(&mut self, id: u8);
-    /// Deferred baud change -- applied at TX complete so the ack leaves at the old rate.
+    /// Deferred baud change - applied at TX complete so the ack leaves at the old rate.
     fn stage_baud(&mut self, baud: BaudRate);
     /// Immediate: the bus caches this for chain-reclaim timing (protocol sec 5).
     fn set_response_deadline(&mut self, us: u16);
@@ -151,10 +151,10 @@ pub trait Reply {
 
 /// Outcome of a [`Dispatch::dispatch`]: whether a table effect was staged.
 pub enum Dispatched {
-    /// No table effect -- nothing awaits a verdict in the dispatcher (any
+    /// No table effect - nothing awaits a verdict in the dispatcher (any
     /// staged reply is the bus's wire effect to gate).
     Done,
-    /// A table effect is staged; the caller owes the verdict --
+    /// A table effect is staged; the caller owes the verdict -
     /// [`Dispatch::commit`] on CRC pass, [`Dispatch::revert`] on fail.
     Pending,
 }
@@ -163,7 +163,7 @@ pub enum Dispatched {
 /// its ctx. `R` is generic per call so the hot path avoids `dyn Reply`.
 ///
 /// Dispatch-before-verdict is the spine: `dispatch` runs before the frame's
-/// CRC verdict and STAGES effects -- the reply through `R` (the wire effect,
+/// CRC verdict and STAGES effects - the reply through `R` (the wire effect,
 /// sent or dropped by the bus) and checked writes (the table effect, gated by
 /// [`Self::commit`]/[`Self::revert`]). COMMIT and MGMT
 /// cannot stage their effects; the bus routes them verdict-first (CRC checked
@@ -176,7 +176,7 @@ pub trait Dispatch {
         reply: &mut R,
     ) -> Dispatched;
 
-    /// Verdict pass: promote the staged table effect -- a plain write applies
+    /// Verdict pass: promote the staged table effect - a plain write applies
     /// into the live table and fires its hooks; a held write keeps its
     /// entries for a later COMMIT. The bus commits before it sequences the
     /// staged reply, so the ack never leaves ahead of the effect.

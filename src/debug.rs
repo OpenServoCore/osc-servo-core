@@ -5,7 +5,7 @@
 /// Debuggers (probe-rs, wlink, OpenOCD) set this on attach.
 ///
 /// To inspect locals at the breakpoint: build with `debug = 2`; note
-/// `opt-level = "z"` may show vars as `<optimized out>` -- wrap in
+/// `opt-level = "z"` may show vars as `<optimized out>` - wrap in
 /// `core::hint::black_box` or log explicitly.
 #[macro_export]
 macro_rules! bp {

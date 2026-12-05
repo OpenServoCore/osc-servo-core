@@ -6,13 +6,13 @@
 //!
 //!   [0]    magic
 //!   [1]    layout version
-//!   [2..4] seq u16 LE -- A/B alternation picks the wrapping-newest
+//!   [2..4] seq u16 LE - A/B alternation picks the wrapping-newest
 //!   [4..6] body len u16 LE (= config + profile)
 //!   [6..8] CRC-16/ARC u16 LE over bytes 0..6 ++ 8..IMAGE_LEN
 //!   [8..]  config region (112 B) ++ profile region (64 B), raw table bytes
 //!
 //! The CRC sits in the header (not the tail) so every segment is a whole
-//! number of words -- the flash provider streams header/config/profile
+//! number of words - the flash provider streams header/config/profile
 //! straight into the page buffer with no byte packing and no staging copy.
 //!
 //! The CALIB region persists as its own image (same header layout, magic
@@ -66,7 +66,7 @@ pub const CALIB_IMAGE_VERSION: u8 = 9;
 pub struct StoreError;
 
 /// protocol sec 8.4 persistence port. Both methods are cold and blocking: on flash,
-/// `save` stalls the caller for the erase + program time (ms-scale) -- the
+/// `save` stalls the caller for the erase + program time (ms-scale) - the
 /// torque gate in dispatch is what makes that stall safe.
 pub trait ConfigStore: Sync {
     /// Persist the two images (config+profile, calib+tables) in that
@@ -78,7 +78,7 @@ pub trait ConfigStore: Sync {
         calib: &[u8; CALIB_LEN],
         lut: &[i16; INTERVALS],
     ) -> Result<(), StoreError>;
-    /// FACTORY (protocol sec 8.5): invalidate every slot -- the erased store IS the
+    /// FACTORY (protocol sec 8.5): invalidate every slot - the erased store IS the
     /// factory state; the follow-up reboot re-seeds board defaults.
     fn wipe(&self) -> Result<(), StoreError>;
 }
@@ -151,7 +151,7 @@ pub fn header(
     h
 }
 
-/// Assemble a whole image in RAM -- for hosts, fakes, and tests; the chip
+/// Assemble a whole image in RAM - for hosts, fakes, and tests; the chip
 /// provider streams the three segments instead (no staging buffer).
 pub fn assemble(
     out: &mut [u8; IMAGE_LEN],
@@ -172,7 +172,7 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    /// Validate a slot (extra bytes past `IMAGE_LEN` -- the rest of the page --
+    /// Validate a slot (extra bytes past `IMAGE_LEN` - the rest of the page -
     /// are ignored). Magic, version, len, and CRC gate integrity; the
     /// allowed-rules pass gates safety: overlay writes raw bytes into
     /// enum/bool-typed table fields, and an out-of-range discriminant there
@@ -337,7 +337,7 @@ impl PersistTable for ControlTableCell {
         }
     }
 
-    /// Overlay a validated image onto the live table -- raw byte copy,
+    /// Overlay a validated image onto the live table - raw byte copy,
     /// deliberately bypassing ro masks and field rules (`Image::parse`
     /// already gated the UB-critical bytes; everything else was rule-valid
     /// when saved). The image holds no identity byte: IDENTITY lies outside
@@ -354,7 +354,7 @@ impl PersistTable for ControlTableCell {
         }
     }
 
-    /// Overlay a validated calib image -- whole region, nothing skipped: every
+    /// Overlay a validated calib image - whole region, nothing skipped: every
     /// field is data. RO board facts (`seed_calib_sense`, `seed_calib_board`) must be
     /// re-seeded by install AFTER this overlay so board data always wins over
     /// a stale image. Bringup-only, pre-IRQ; sole writer.
@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn parse_rejects_disallowed_enum_byte() {
         // A CRC-valid image planting an out-of-range discriminant must not
-        // parse -- overlay would construct an invalid enum (UB).
+        // parse - overlay would construct an invalid enum (UB).
         let (mut config, profile) = body();
         config[c(addr::limits::STALL_RESPONSE)] = 2;
         let mut img = [0u8; IMAGE_LEN];
