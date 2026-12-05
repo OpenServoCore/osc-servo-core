@@ -17,14 +17,14 @@ pub type StagedWrites = control_table::StagedWrites<ControlTableCell, STAGE_BYTE
 /// and asks it for a [`Dispatcher`] each time it has a decoded request to run.
 pub struct Session {
     staged: StagedWrites,
-    pending: Option<PendingWrite>,
+    pending: PendingWrite,
 }
 
 impl Session {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             staged: StagedWrites::new(),
-            pending: None,
+            pending: PendingWrite::Idle,
         }
     }
 

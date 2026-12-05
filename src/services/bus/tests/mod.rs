@@ -138,7 +138,7 @@ impl Reply for FakeReply {
 /// effect, exactly as the bus does after a clean CRC).
 fn go(shared: &Shared, staged: &mut StagedWrites, req: Request<'_>, may_reply: bool) -> FakeReply {
     let mut reply = FakeReply::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut d = Dispatcher::new(shared, staged, &mut pending);
     if matches!(
         d.dispatch(&req, RequestCtx { may_reply }, &mut reply),
@@ -1320,7 +1320,7 @@ fn write(addr: u16, data: &[u8], hold: bool) -> Request<'_> {
 fn disp<'a>(
     shared: &'a Shared,
     staged: &'a mut StagedWrites,
-    pending: &'a mut Option<crate::services::bus::PendingWrite>,
+    pending: &'a mut crate::services::bus::PendingWrite,
 ) -> Dispatcher<'a> {
     Dispatcher::new(shared, staged, pending)
 }
@@ -1329,7 +1329,7 @@ fn disp<'a>(
 fn write_stages_then_commit_applies() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     let out = disp(&shared, &mut staged, &mut pending).dispatch(
@@ -1354,7 +1354,7 @@ fn write_stages_then_commit_applies() {
             .table
             .with_table(|t| t.control.lifecycle.torque_enable)
     );
-    assert!(pending.is_none());
+    assert!(pending.is_idle());
     assert!(
         staged.is_empty(),
         "a plain write clears its staging on commit"
@@ -1365,7 +1365,7 @@ fn write_stages_then_commit_applies() {
 fn write_reverts_on_fail_verdict() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     let out = disp(&shared, &mut staged, &mut pending).dispatch(
@@ -1377,7 +1377,7 @@ fn write_reverts_on_fail_verdict() {
 
     // CRC failed: revert -- the table and staging are byte-identical to before.
     disp(&shared, &mut staged, &mut pending).revert();
-    assert!(pending.is_none());
+    assert!(pending.is_idle());
     assert!(staged.is_empty());
     assert!(
         !shared
@@ -1390,7 +1390,7 @@ fn write_reverts_on_fail_verdict() {
 fn write_validation_reject_nacks_nothing_staged() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     // 2 is outside a bool field's allowed {0, 1}: validation reject.
@@ -1402,7 +1402,7 @@ fn write_validation_reject_nacks_nothing_staged() {
     assert!(matches!(out, Dispatched::Done), "a reject owes no verdict");
     assert_eq!(reply.last().result, ResultCode::Validation);
     assert!(staged.is_empty());
-    assert!(pending.is_none());
+    assert!(pending.is_idle());
 }
 
 /// Fill the staging data buffer to capacity with checked writes: PROFILE's
@@ -1426,7 +1426,7 @@ fn held_write_staging_full_nacks_busy_nothing_staged() {
     let mut staged = StagedWrites::new();
     let filler = fill_staging(&shared, &mut staged);
 
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let out = disp(&shared, &mut staged, &mut pending).dispatch(
         &write(CONTROL_BASE_ADDR, &[1], true),
@@ -1436,7 +1436,7 @@ fn held_write_staging_full_nacks_busy_nothing_staged() {
     assert!(matches!(out, Dispatched::Done));
     // Held entries filled the buffer -- a COMMIT drains it, so Busy is honest.
     assert_eq!(reply.last().result, ResultCode::Busy);
-    assert!(pending.is_none());
+    assert!(pending.is_idle());
     // Nothing staged on top: only the pre-existing filler entries remain.
     assert_eq!(staged.iter().count(), filler);
 }
@@ -1449,7 +1449,7 @@ fn plain_write_needs_no_staging_room() {
     let mut staged = StagedWrites::new();
     let filler = fill_staging(&shared, &mut staged);
 
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let gv = 7i32.to_le_bytes();
     let out = disp(&shared, &mut staged, &mut pending).dispatch(
@@ -1474,7 +1474,7 @@ fn plain_write_needs_no_staging_room() {
 fn dangling_pending_write_auto_reverts_on_next_dispatch() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     // A plain and a held write, each never committed nor reverted (frame died
@@ -1485,7 +1485,7 @@ fn dangling_pending_write_auto_reverts_on_next_dispatch() {
             RequestCtx { may_reply: true },
             &mut reply,
         );
-        assert!(pending.is_some());
+        assert!(!pending.is_idle());
         assert_eq!(staged.is_empty(), !hold);
 
         // A following dispatch drops the dangling write before running.
@@ -1495,7 +1495,7 @@ fn dangling_pending_write_auto_reverts_on_next_dispatch() {
             RequestCtx { may_reply: true },
             &mut reply2,
         );
-        assert!(pending.is_none());
+        assert!(pending.is_idle());
         assert!(staged.is_empty());
         assert!(
             !shared
@@ -1509,7 +1509,7 @@ fn dangling_pending_write_auto_reverts_on_next_dispatch() {
 fn real_commit_after_dangling_write_applies_only_held_entries() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     // A HOLD write stages torque_enable=1 and gets its PASS verdict (the held
@@ -1528,7 +1528,7 @@ fn real_commit_after_dangling_write_applies_only_held_entries() {
         RequestCtx { may_reply: true },
         &mut reply,
     );
-    assert!(pending.is_some());
+    assert!(!pending.is_idle());
 
     // Real COMMIT auto-reverts the dangling write, then applies only the held
     // torque_enable -- the phantom goal_velocity is gone.
@@ -1554,7 +1554,7 @@ fn real_commit_after_dangling_write_applies_only_held_entries() {
 fn held_write_keeps_entries_through_its_verdict() {
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     let out = disp(&shared, &mut staged, &mut pending).dispatch(
@@ -1568,7 +1568,7 @@ fn held_write_keeps_entries_through_its_verdict() {
     // CRC passed: a held write keeps its entry staged (it applies on COMMIT).
     // SAFETY: the request bytes outlive the verdict.
     unsafe { disp(&shared, &mut staged, &mut pending).commit(&mut reply) };
-    assert!(pending.is_none());
+    assert!(pending.is_idle());
     assert!(
         !staged.is_empty(),
         "the held entry survives its own verdict"
@@ -1597,7 +1597,7 @@ fn hooks_fire_on_write_commit() {
     use crate::regions::config::addr::common::ID;
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     disp(&shared, &mut staged, &mut pending).dispatch(
@@ -1620,7 +1620,7 @@ fn hooks_fire_on_real_commit() {
     use crate::regions::config::addr::common::ID;
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     disp(&shared, &mut staged, &mut pending).dispatch(
@@ -1646,7 +1646,7 @@ fn hooks_fire_on_real_commit() {
 fn pass(
     shared: &Shared,
     staged: &mut StagedWrites,
-    pending: &mut Option<crate::services::bus::PendingWrite>,
+    pending: &mut crate::services::bus::PendingWrite,
     reply: &mut FakeReply,
     req: Request<'_>,
 ) {
@@ -1680,7 +1680,7 @@ fn tel_count_write_arms_with_the_live_chunks() {
     let (rail, none) = (ident_rail().to_le_bytes(), Chunks::NONE.to_le_bytes());
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let mut go = |reply: &mut FakeReply, req| pass(&shared, &mut staged, &mut pending, reply, req);
 
@@ -1708,7 +1708,7 @@ fn one_write_sets_the_row_and_arms() {
     use crate::regions::control::addr::tel::TEL_CHUNK0_ADDR;
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let mut arm = [0u8; 10];
     arm[..8].copy_from_slice(&ident_rail().to_le_bytes());
@@ -1730,7 +1730,7 @@ fn chunk_writes_land_and_an_arm_over_no_row_disarms() {
     use crate::regions::control::addr::tel::{TEL_CHUNK0_ADDR, TEL_CHUNK0_LEN, TEL_COUNT};
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let row = ident_rail().to_le_bytes();
     for (addr, v) in [
@@ -1760,7 +1760,7 @@ fn held_chunks_and_count_arm_together_at_commit() {
     use crate::regions::control::addr::tel::TEL_COUNT;
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
 
     pass(
@@ -1801,7 +1801,7 @@ fn a_tel_arm_beside_an_unjudged_shunt_arm_parks() {
     let rail = ident_rail().to_le_bytes();
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let mut go = |reply: &mut FakeReply, req| pass(&shared, &mut staged, &mut pending, reply, req);
     go(&mut reply, write_chunks(&rail, false));
@@ -1832,7 +1832,7 @@ fn permit_write_bumps_the_generation_only_when_set() {
     use crate::regions::control::addr::lifecycle::{GOAL_DUTY, STALL_PERMIT, TORQUE_ENABLE};
     let shared = Shared::new();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let mut go = |req| pass(&shared, &mut staged, &mut pending, &mut reply, req);
 
@@ -1889,7 +1889,7 @@ fn config_commits_step_the_count_one_pair_per_frame() {
         t.config.pos_soft.pos_max_soft_counts = 4095;
     });
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let mut go = |req| pass(&shared, &mut staged, &mut pending, &mut reply, req);
 
@@ -1924,7 +1924,7 @@ fn a_common_block_write_leaves_the_kernel_configuration_alone() {
     use crate::regions::config::addr::common::{BAUD_RATE_IDX, ID, RESPONSE_DEADLINE_US};
     let shared = shared_with_uid();
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let mut go = |req| pass(&shared, &mut staged, &mut pending, &mut reply, req);
 
@@ -2030,7 +2030,7 @@ fn a_commit_keeps_the_goals_its_held_writes_carry() {
     let shared = Shared::new();
     left_behind(&shared, true, 1500 << 16);
     let mut staged = StagedWrites::new();
-    let mut pending = None;
+    let mut pending = crate::services::bus::PendingWrite::Idle;
     let mut reply = FakeReply::new();
     let mut go = |req| pass(&shared, &mut staged, &mut pending, &mut reply, req);
     let cap = 200i16.to_le_bytes();

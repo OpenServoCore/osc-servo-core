@@ -1,5 +1,3 @@
-use core::mem::MaybeUninit;
-
 use control_table::{RegisterFile, Snapshot};
 use heapless::Vec;
 use osc_protocol::FrameBytes;
@@ -56,6 +54,9 @@ fn error_to_result(e: Error) -> ResultCode {
 ///
 /// [`Session`]: super::session::Session
 pub(crate) enum PendingWrite {
+    /// No write waits for a verdict. The first variant, so an idle session
+    /// is all zero bytes and its static needs no flash image.
+    Idle,
     /// The verdict stores the request bytes in place (the
     /// [`Dispatch::commit`] contract keeps them readable until then).
     Plain {
@@ -71,20 +72,32 @@ pub(crate) enum PendingWrite {
 // on the bus, under its contract.
 unsafe impl Sync for PendingWrite {}
 
+impl PendingWrite {
+    /// Leaves the slot idle and returns what it held.
+    fn take(&mut self) -> Self {
+        core::mem::replace(self, Self::Idle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
 /// Stateless single-shot dispatcher. Holds only borrowed shared state, the
 /// HOLD-write staging buffer, and the pending-write slot -- no per-frame
 /// reassembly; each [`Dispatch::dispatch`] call carries its whole payload.
 pub struct Dispatcher<'a> {
     shared: &'a Shared,
     staged: &'a mut StagedWrites,
-    pending: &'a mut Option<PendingWrite>,
+    pending: &'a mut PendingWrite,
 }
 
 impl<'a> Dispatcher<'a> {
     pub(crate) fn new(
         shared: &'a Shared,
         staged: &'a mut StagedWrites,
-        pending: &'a mut Option<PendingWrite>,
+        pending: &'a mut PendingWrite,
     ) -> Self {
         Self {
             shared,
@@ -98,7 +111,7 @@ impl<'a> Dispatcher<'a> {
     /// lazy). MUST run before any path that reads the staging buffer from the
     /// zero watermark -- otherwise a real COMMIT would apply the phantom bytes.
     fn revert_dangling(&mut self) {
-        if let Some(PendingWrite::Held { snap }) = self.pending.take() {
+        if let PendingWrite::Held { snap } = self.pending.take() {
             self.staged.revert_to(&snap);
         }
     }
@@ -177,7 +190,7 @@ impl Dispatch for Dispatcher<'_> {
 
     unsafe fn commit<R: Reply>(&mut self, reply: &mut R) {
         // Held entries stay staged until a real COMMIT.
-        let Some(PendingWrite::Plain { addr, head, tail }) = self.pending.take() else {
+        let PendingWrite::Plain { addr, head, tail } = self.pending.take() else {
             return;
         };
         // SAFETY: the caller keeps the request bytes readable and unchanged
@@ -405,8 +418,8 @@ impl Dispatcher<'_> {
                 .at(first + i)
                 .map_or(SpanWord::DISABLED, |w| self.shared.table.get(w))
         });
-        let mut spans = [const { MaybeUninit::<Payload>::uninit() }; GATHER_MAX];
-        let mut n = 0;
+        const { assert!(SPANS_PER_SLOT <= GATHER_MAX) };
+        let mut spans: Vec<Payload, GATHER_MAX> = Vec::new();
         let mut total: u16 = 0;
         for w in words {
             let Some((addr, count)) = w.span() else {
@@ -417,18 +430,21 @@ impl Dispatcher<'_> {
                 return nack(reply, ResultCode::Range);
             };
             // SAFETY: as in `ping`.
-            spans[n].write(unsafe { Payload::new(data) });
-            n += 1;
+            if spans.push(unsafe { Payload::new(data) }).is_err() {
+                return nack(reply, ResultCode::Limit);
+            }
             total += count;
         }
-        if n == 0 {
+        // The slice is taken once, before the empty test. A borrow after the
+        // test costs every reply, because the shared reply staging then loses
+        // the fact that each caller passes at least one span.
+        let spans = spans.as_slice();
+        if spans.is_empty() {
             return nack(reply, ResultCode::Range);
         }
         if total > MAX_PAYLOAD as u16 {
             return nack(reply, ResultCode::Limit);
         }
-        // SAFETY: the loop wrote `spans[i]` for every `i < n` it counted.
-        let spans = unsafe { spans[..n].assume_init_ref() };
         let _ = reply.send_status_gather(ResultCode::Ok, alert, spans);
     }
 
@@ -467,7 +483,7 @@ impl Dispatcher<'_> {
         match checked {
             Ok(()) => {
                 Self::ack(alert, ctx, Ok(()), reply);
-                *self.pending = Some(pending);
+                *self.pending = pending;
                 Dispatched::Pending
             }
             Err(Error::StagingFull) => {
@@ -502,7 +518,9 @@ impl Dispatcher<'_> {
             let len = data.len() as u16;
             config |= reaches_the_kernel(addr, len);
             mode = mode_in(addr, data, &[]).or(mode);
-            let _ = spans.push((addr, len));
+            // SAFETY: `StagedWrites::iter` gives at most `STAGE_WRITES` writes,
+            // the capacity of `spans`.
+            unsafe { spans.push_unchecked((addr, len)) };
         }
         if let Some(mode) = mode {
             self.shared.goals_at_rest_before(mode);
@@ -520,7 +538,7 @@ impl Dispatcher<'_> {
         self.staged.clear();
         Self::ack(alert, ctx, Ok(()), reply);
         let mut hooks = ControlTableHooks::new(reply);
-        for &(addr, len) in &spans {
+        for &(addr, len) in spans.iter() {
             self.after_commit(addr, len);
             self.shared.table.run_hooks(addr, len, &mut hooks);
         }
