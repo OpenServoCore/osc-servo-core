@@ -91,7 +91,7 @@ pub const EVENT_REGIMES: usize = Regime::EVENT_ROWS.len();
 ///
 /// M, every gated window's ticks by drive arm, the TEL windows' plain
 /// ticks among them, a closing tick booked apart, three runs of the
-/// budgets hardware test (timing-pass) on an osc-dev-v006
+/// budgets hardware test on an osc-dev-v006
 /// `build-image.sh` bench image of this stack, which carries the
 /// window-current work, so each
 /// cell upper-bounds the kernels below it: Open over the Open ticks,
@@ -338,7 +338,7 @@ pub const TEL_LANE_MEAN: u32 = 124;
 /// DECIM_SLOW periods): the permit lease and the two heats, on top of the
 /// phase's row, per regime. M: the due bodies' maximum over the phase's
 /// plain maximum that sets its row, every gated window with no TEL, on the
-/// image and runs of [`KERNEL`] (timing-pass), with the rule's margin:
+/// image and runs of [`KERNEL`], with the rule's margin:
 /// Open 744 over 636, the READ windows'; Closed 1341 over 1233, the
 /// stepping window's.
 pub const SLOW_DUE: [u32; EVENT_REGIMES] = [156, 156];
@@ -352,7 +352,7 @@ pub const SLOW_FINISH: u32 = 438;
 
 /// The tick-load counters' close every `kernel::HEALTH_CLOSE_TICKS` ticks, on top
 /// of the tick it lands on, and the catch-up it adds after a lost tick.
-/// HEALTH_CLOSE, M: timing-pass, the closing ticks' maximum over the plain
+/// HEALTH_CLOSE, M: the runs of [`KERNEL`], the closing ticks' maximum over the plain
 /// maximum (in the TEL windows over the TEL ticks'), either regime, every
 /// window with the report-only one, 3 runs, with the rule's margin: 138
 /// (Closed, the openloop window's; 126 in the TEL windows). The probe
@@ -442,7 +442,7 @@ pub const WINDOW_TICKS: [usize; 4] = [2, 4, 10, 20];
 
 /// gamma(k) on the bench by regime: the most the bodies of k consecutive
 /// ticks took, events included. M: the quiet windows (Open) and the
-/// stepping windows (Closed), 3 runs (timing-pass), on the window-record
+/// stepping windows (Closed), 3 runs, on the window-record
 /// image, with the rule's margin. The record updates after the exit stamp, outside every
 /// body; that image's quiet-window plain maxima read within 3 ticks of the
 /// bench image's, layout.
@@ -472,12 +472,12 @@ impl Body {
 /// Longest body of each bus vector at [`BUDGET_BAUD_HZ`], any traffic.
 ///
 /// M, each body's net maximum over every gated window, a 1M window's
-/// Deadline less [`spin_extra`]. BreakWake and Deadline: fixa-step1, 2 runs
+/// Deadline less [`spin_extra`]. BreakWake and Deadline: 2 runs
 /// of the budgets hardware test on an osc-dev-v006 `build-image.sh` bench
 /// image of the break-stamp framer, BreakWake 1052 (TEL still and TEL stepping),
 /// Deadline 5635 (the goal WRITE at 1M); the measured Deadline holds
-/// [`BUS_TOUCH`] and [`COMMIT_TOUCH`]. TxDone: r3-refill, 3 runs, 305
-/// (stepping).
+/// [`BUS_TOUCH`] and [`COMMIT_TOUCH`]. TxDone: 3 runs of the same test on
+/// an osc-dev-v006 `build-image.sh` bench image, 305 (stepping).
 pub const fn body(b: Body) -> u32 {
     match b {
         Body::BreakWake => 1100,
@@ -489,9 +489,9 @@ pub const fn body(b: Body) -> u32 {
 /// The same bodies' mean over a window.
 ///
 /// M, each body's largest window mean (at least [`MEAN_MIN_BODIES`]
-/// bodies), the same spin rule. BreakWake and Deadline: fixa-step1, the
+/// bodies), the same spin rule. BreakWake and Deadline: the
 /// same 2 runs, BreakWake 854 (openloop), Deadline 4249 (the goal WRITE),
-/// the touches held as the maximum's. TxDone: r3-refill, 261 (ping 1M) on
+/// the touches held as the maximum's. TxDone: the same 3 runs, 261 (ping 1M) on
 /// an osc-dev-v006 build-image.sh image: cargo hashes the path of every
 /// path dependency into the crate metadata, so the release layout links the ISR bodies in
 /// another function order than a checkout build, and the checkout's 243
