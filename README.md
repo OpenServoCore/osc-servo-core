@@ -5,12 +5,12 @@
 
 osc-servo-core is the chip-independent kernel of the [OpenServoCore](https://github.com/OpenServoCore) smart servo firmware. OpenServoCore is an open smart servo project.
 
-A smart servo runs its control loops on every PWM period. It estimates speed, position and winding temperature from cheap sensors (a potentiometer and a shunt). It protects its motor and gears, and it answers a host that reads and writes its registers over a bus. On a small microcontroller all of this shares one core, with no operating system. osc-servo-core holds that work and has no chip code. A chip crate such as [osc-servo-ch32](https://github.com/OpenServoCore/osc-servo-ch32) runs it from its interrupts and hands it the sensor samples.
+A smart servo runs its control loops on every PWM period. It estimates speed, position and winding temperature from simple sensors (a potentiometer and a shunt). It protects its motor and gears, and it answers a host that reads and writes its registers over a bus. On a small microcontroller all of this shares one core, with no operating system. osc-servo-core holds that work and has no chip code. A chip crate such as [osc-servo-ch32](https://github.com/OpenServoCore/osc-servo-ch32) runs it from its interrupts and hands it the sensor samples.
 
 ## Highlights
 
 - A cascade of current, velocity and position loops. The current loop runs on every 20 kHz PWM period, and the outer loops run at 2 kHz.
-- Estimators for cheap hardware: speed from the motor's back-EMF, position from an observer on the potentiometer, and the winding temperature.
+- Estimators for simple sensors: speed from the motor's back-EMF, position from an observer on the potentiometer, and the winding temperature.
 - A fixed tick schedule in which every phase has a cost budget in CPU cycles.
 - `no_std`, no heap and no chip code.
 - It serves the OpenServoCore control table and bus protocol. It is not a general motor-control library.
