@@ -1,4 +1,4 @@
-//! TEL stream fit: the bounded burst of osc-native status frames (result =
+//! TEL stream fit: the bounded burst of OSC protocol status frames (result =
 //! `Stream`, protocol sec 4.4) a servo emits on the main bus after a
 //! committed nonzero `tel_count` write, at [`BAUD`] only, sized to the
 //! kernel's tick. The payload layout is `osc_protocol::tel`'s.
