@@ -10,7 +10,7 @@ Notation first. A star means a target ($\theta^{\ast}$), a hat means an estimate
 
 Before diving in, I want to be honest about where this design comes from. It is built on the inspirational work of Adam Bäckström's [ServoProject](https://github.com/adamb314/ServoProject), design sessions with Claude (Anthropic's Fable 5 model), and my own limited understanding of control theory. I'm not a professional embedded developer or a control theory guy. I did CE/EE in school and took some basic control theory courses, and that was enough to drive parts of this design, but only to a limited degree.
 
-So if you see any issues or errors in the design, or would like to contribute ideas, feel free to leave a message on the [discussion board](https://github.com/OpenServoCore/open-servo-core/discussions). I'd love to hear your thoughts.
+So if you see any issues or errors in the design, or would like to contribute ideas, feel free to leave a message on the [discussion board](https://github.com/orgs/OpenServoCore/discussions). I'd love to hear your thoughts.
 
 ## The Plant
 
@@ -467,4 +467,4 @@ Two notes reading it. The `i_lim` block keeps its `min()` inputs folded in, the 
 - The winding estimate's absolute rests on the board NTC reading the motor's surroundings at rest and on two gains fit from one seat holding across seats; on the development board the body gain spreads seat to seat, which is what pooling holds is for. How far the NTC and a thermocouple on the can disagree at rest is an open rig question.
 - The shunt sampling windows depend on the bridge's decay behavior, and getting them wrong silently corrupts $\hat i$, which then poisons the observer and the heats downstream. This one deserves paranoia.
 
-If you made it this far and can poke a hole in any of this, please do. The invitation from the top of the doc stands: open a [discussion](https://github.com/OpenServoCore/open-servo-core/discussions), I'd love to hear it.
+If you made it this far and can poke a hole in any of this, please do. The invitation from the top of the doc stands: open a [discussion](https://github.com/orgs/OpenServoCore/discussions), I'd love to hear it.
