@@ -37,7 +37,7 @@ fn mode_in(addr: u16, head: &[u8], tail: &[u8]) -> Option<u8> {
         .copied()
 }
 
-/// Map a control-table write/stage failure onto an osc-native result code
+/// Map a control-table write/stage failure onto an OSC protocol result code
 /// (protocol sec 4.3 layer 2). Read-only writes are `Access`; field-rule rejections are
 /// `Validation`; the rest (bounds, staging-full) are `Range`.
 fn error_to_result(e: Error) -> ResultCode {
