@@ -345,7 +345,7 @@ A textbook Kalman filter recomputes its gains every cycle with matrix math. For 
 
 The third state $\hat\tau_d$ is the fun one. It is the disturbance torque, the torque the model cannot explain. In other words, it is an estimate of the external load on the shaft. Contact detection and collision stopping fall out of it basically for free.
 
-The measurement source is whatever the best position sensor is. Swapping sensors swaps the measurement source and the gain set, and nothing else. On the pot tier the measurement is the linearized pot: the firmware runs every raw sample through the per-unit table before it reaches the observer, so $\theta_\text{meas}$, and with it $\hat\theta$ and everything downstream, is in counts that are linear in shaft angle. The raw sample is still published beside it.
+The measurement source is whatever the best position sensor is. Swapping sensors swaps the measurement source and the gain set, and nothing else. With the stock pot the measurement is the linearized pot: the firmware runs every raw sample through the per-unit table before it reaches the observer, so $\theta_\text{meas}$, and with it $\hat\theta$ and everything downstream, is in counts that are linear in shaft angle. The raw sample is still published beside it.
 
 What this observer owns is worth listing, because it is not everything. It owns $\hat\theta$, which the position loop closes on. It owns $\hat\tau_d$, so contact detection, the collision trip and the position hold's park read it. And it owns its own $\hat\omega$ for every decision that is shaped around rest rather than around speed: the press detector pairs held current above `yield_current` with $|\hat\omega|$ under a threshold. That estimate is always there and it reads small at rest, and rest is exactly where the back-EMF has no drive window to measure in. The velocity loop closes on this estimate plus the back-EMF's fast part, below.
 
@@ -411,13 +411,13 @@ As a bonus, the difference $\hat\theta_m/N - \hat\theta_\text{out}$ traced acros
 
 This two-encoder scheme is the heart of Adam Bäckström's [ServoProject](https://github.com/adamb314/ServoProject), which is where I learned it.
 
-## Sensing Tiers
+## Sensor Options
 
-The same cascade runs against three sensor configurations. Each addition upgrades some estimates and touches nothing else. The main board routes two two-channel analog inputs, a position pair on the output side and an encoder pair at the motor, so the tiers stay additive: you upgrade the sensors, you never respin the board.
+The same cascade runs against three sensor configurations. Each addition upgrades some estimates and touches nothing else. The main board routes two two-channel analog inputs, a position pair on the output side and an encoder pair at the motor, so the options stay additive: you upgrade the sensors, you never respin the board.
 
-- **Tier 1: main board only.** The shunt, the two terminal dividers, and the servo's stock potentiometer on one channel of the position pair. No extra parts. This is the baseline build, and it already runs the full cascade.
-- **Tier 2: output encoder coupon.** A tiny board soldered onto the same pot legs. The gutted pot stays on as the shaft bearing, a small diametral magnet rides the shaft, and an SC4251 sin/cos Hall sensor feeds both channels of the position pair. Absolute output angle, continuous rotation, and no wiper left to wear out. I plan to design a proper mechanical housing for the shaft and magnet later. For now the gutted pot does the job at the experimental stage.
-- **Tier 3: motor encoder flex.** A flex PCB tucked under the motor. Two reflective IR sensors (ITR1204 class) read a printed pattern disc on the motor pinion and feed the encoder pair. This is the motor-shaft encoder that unlocks the dual-encoder structure above.
+- **Main board only.** The shunt, the two terminal dividers, and the servo's stock potentiometer on one channel of the position pair. No extra parts. This is the baseline build, and it already runs the full cascade.
+- **Output encoder coupon, a future add-on.** A tiny board soldered onto the same pot legs. The gutted pot stays on as the shaft bearing, a small diametral magnet rides the shaft, and an SC4251 sin/cos Hall sensor feeds both channels of the position pair. Absolute output angle, continuous rotation, and no wiper left to wear out. I plan to design a proper mechanical housing for the shaft and magnet later. For now the gutted pot does the job at the experimental stage.
+- **Motor encoder flex, a future add-on.** A flex PCB tucked under the motor. Two reflective IR sensors (ITR1204 class) read a printed pattern disc on the motor pinion and feed the encoder pair. This is the motor-shaft encoder that unlocks the dual-encoder structure above.
 
 | quantity | I/V sensing + pot | + output magnetic encoder | + motor-shaft encoder |
 |---|---|---|---|
