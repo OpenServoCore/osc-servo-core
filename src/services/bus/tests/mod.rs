@@ -835,7 +835,8 @@ fn a_write_sets_unsaved_exactly_inside_the_saved_run() {
             pos_min_phys_counts: 100,
             pos_max_phys_counts: 4000,
             id: 1,
-            ..Default::default()
+            baud: crate::BaudRate::default(),
+            response_deadline_us: 0,
         },
         &crate::board::protection_seed(
             &crate::test_support::TEST_PROTECTION,

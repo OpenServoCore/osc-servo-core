@@ -515,8 +515,11 @@ mod tests {
     fn seed(table: &ControlTableCell) {
         table.seed_config_defaults(
             &ConfigDefaults {
+                pos_min_phys_counts: 0,
+                pos_max_phys_counts: 0,
                 id: 1,
-                ..Default::default()
+                baud: crate::BaudRate::default(),
+                response_deadline_us: 0,
             },
             &protection_seed(
                 &TEST_PROTECTION,

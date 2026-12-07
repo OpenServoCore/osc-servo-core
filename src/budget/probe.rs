@@ -10,7 +10,7 @@ use super::{
     Body, CLOCK_HZ, EVENT_REGIMES, Events, Frame, PHASES, Regime, TICKS_PER_US, WINDOW_TICKS,
 };
 use crate::kernel::{ProbeTags, phase};
-use crate::tel::STREAM_SAMPLES_MAX;
+use crate::tel::ROWS_PER_FRAME;
 
 impl Events {
     /// The events of the kernel tick between `before` and `after`, its tags
@@ -991,7 +991,7 @@ pub struct TelReport {
     pub tel_n: u32,
     pub bank: Option<f32>,
     pub bank_n: u32,
-    /// The mean TEL tick's excess, one tick in [`STREAM_SAMPLES_MAX`]
+    /// The mean TEL tick's excess, one tick in [`ROWS_PER_FRAME`]
     /// banking.
     pub per_tick: Option<f32>,
     /// The stamped steps' total of the same mean tick, and the stamped
@@ -1008,7 +1008,7 @@ impl TelReport {
     pub fn of(k: &KernelProbe, t: &TelTally) -> Self {
         let tel = matched(k, &t.tel_n, t.tel_sum.map(u64::from), None);
         let bank = matched(k, &t.bank_n, t.bank_sum.map(u64::from), None);
-        let w = 1.0 / STREAM_SAMPLES_MAX as f32;
+        let w = 1.0 / ROWS_PER_FRAME as f32;
         let mix = |row: f32, bank: f32| (1.0 - w) * row + w * bank;
         let mean = |s: Tally| (s.n != 0).then_some(s.sum as f32 / s.n as f32);
         let steps = match (mean(t.tel_steps), mean(t.bank_steps)) {

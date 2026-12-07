@@ -927,7 +927,7 @@ fn tel_cost_matches_each_tel_tick_to_its_phase() {
         (r.bank, r.bank_n),
         (Some(banked as f32), 2 * MEAN_MIN_BODIES)
     );
-    let w = 1.0 / crate::tel::STREAM_SAMPLES_MAX as f32;
+    let w = 1.0 / crate::tel::ROWS_PER_FRAME as f32;
     let mix = |a: f32, b: f32| (1.0 - w) * a + w * b;
     let near = |x: Option<f32>, want: f32| x.is_some_and(|x| (x - want).abs() < 1e-3);
     assert!(near(r.per_tick, mix(enc as f32, banked as f32)), "{r:?}");
@@ -1006,7 +1006,7 @@ fn tel_self_check_measures_the_glue() {
     let (k, t) = telcost_window(250, 45, 9);
     let r = TelReport::of(&k, &t);
     let near = |x: Option<f32>, want: f32| x.is_some_and(|x| (x - want).abs() < 0.05);
-    let w = 1.0 / crate::tel::STREAM_SAMPLES_MAX as f32;
+    let w = 1.0 / crate::tel::ROWS_PER_FRAME as f32;
     let steps = (1.0 - w) * 250.0 + w * 450.0;
     assert!(near(r.steps, steps), "{r:?}");
     assert!(near(r.glue(), 45.0), "{r:?}");
