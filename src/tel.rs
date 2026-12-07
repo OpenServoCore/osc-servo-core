@@ -5,7 +5,7 @@
 
 pub use osc_protocol::tel::{CHUNKS_MAX, Chunk, Chunks};
 use osc_protocol::wire::{self, BREAK_BIT_TIMES};
-pub use osc_servo_abi::tel::{BAUD, ROW_BYTES_MAX, RowCheck, STREAM_SAMPLES_MAX};
+pub use osc_servo_abi::tel::{BAUD, ROW_BYTES_MAX, ROWS_PER_FRAME, RowCheck};
 
 pub const STREAM_HDR: usize = osc_protocol::tel::STREAM_HEAD_LEN;
 
@@ -18,16 +18,16 @@ pub const LANE_TICKS: usize = 2;
 /// inside its batch's ticks less [`LANE_TICKS`].
 pub const fn frame_fits(row: usize) -> bool {
     let tick_bits = BAUD.as_hz() / crate::kernel::TICK_HZ;
-    let bits = (STREAM_SAMPLES_MAX - LANE_TICKS) as u32 * tick_bits;
+    let bits = (ROWS_PER_FRAME - LANE_TICKS) as u32 * tick_bits;
     let chars = (bits.saturating_sub(BREAK_BIT_TIMES) / wire::CHAR_BIT_TIMES) as usize;
     // ID, LEN, INST and CRC around the payload (protocol sec 3.1).
     let framing = wire::footprint(wire::len_for(0)) - 1;
-    framing + STREAM_HDR + STREAM_SAMPLES_MAX * row <= chars
+    framing + STREAM_HDR + ROWS_PER_FRAME * row <= chars
 }
 
 const _: () = assert!(frame_fits(ROW_BYTES_MAX));
 
-pub const STREAM_PAYLOAD_MAX: usize = STREAM_HDR + STREAM_SAMPLES_MAX * ROW_BYTES_MAX;
+pub const STREAM_PAYLOAD_MAX: usize = STREAM_HDR + ROWS_PER_FRAME * ROW_BYTES_MAX;
 
 #[cfg(test)]
 mod tests {
