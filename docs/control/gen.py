@@ -119,7 +119,7 @@ d += elm.Arrow().at(cl.E).right(1.4).label('ω_ref', loc='top').color(C_POS)
 # feedbacks
 d += elm.Arrow().at((s1.absanchors['S'][0], s1.absanchors['S'][1] - 1.2)).up(1.2).label('θ̂', loc='bottom').color(C_EST)
 d += elm.Arrow().at((s2.absanchors['N'][0], s2.absanchors['N'][1] + 1.2)).down(1.2).label('ω*  (ff from TRAJ)', loc='top').color(C_TRA)
-d += elm.Label(label='tier 3: runs in the motor frame (θ̂_m, references ×N)', fontsize=FSS).at(
+d += elm.Label(label='with a motor encoder: runs in the motor frame (θ̂_m, references ×N)', fontsize=FSS).at(
     (kp.absanchors['S'][0] + 2.0, s1.absanchors['S'][1] - 1.8))
 save(d, 'position-loop.svg')
 
@@ -226,19 +226,19 @@ save(d, 'dual-encoder.svg')
 d = diagram()
 rows = [
     ('shunt ADC', [('window gate', 2.4), ('− offset₀', 2.0), ('× gain_cal', 2.2)], 'î', '', 0.0),
-    ('pot ADC', [('oversample ×16', 2.9), ('LUT_pot', 1.9)], 'θ_out', 'tier 1', -5.2),
-    ('mag sin/cos', [('ellipse correct', 2.8), ('atan2 CORDIC', 2.6), ('LUT_lin', 1.9)], 'θ_out', 'tier 2', -7.1),
-    ('IR ×2 ADC', [('per-unit curve LUT', 3.3), ('fine angle + segment', 3.6)], 'θ_m', 'tier 3', -9.0),
+    ('pot ADC', [('oversample ×16', 2.9), ('LUT_pot', 1.9)], 'θ_out', 'main board', -5.2),
+    ('mag sin/cos', [('ellipse correct', 2.8), ('atan2 CORDIC', 2.6), ('LUT_lin', 1.9)], 'θ_out', 'add-on', -7.1),
+    ('IR ×2 ADC', [('per-unit curve LUT', 3.3), ('fine angle + segment', 3.6)], 'θ_m', 'add-on', -9.0),
 ]
-for src, boxes, out, tier, y in rows:
+for src, boxes, out, note, y in rows:
     d.here = (0, y)
     d += elm.Arrow().right(2.4).label(src, loc='top').color(C_HW)
     for lbl, w in boxes:
         d += (b := dsp.Box(w=w, h=1.1).anchor('W').label(lbl).color(C_EST))
         d += elm.Arrow().at(b.E).right(1.0).color(C_EST)
     d += elm.Label(label=out, color=C_EST).at((d.here[0] + 0.35, d.here[1]))
-    if tier:
-        d += elm.Label(label=tier, fontsize=FSS).at((d.here[0] + 0.55, d.here[1] + 0.42))
+    if note:
+        d += elm.Label(label=note, fontsize=FSS).at((d.here[0] + 0.55, d.here[1] + 0.42))
 # terminal chain: v-diff
 d.here = (0, -1.9)
 d += elm.Arrow().right(2.4).label('terminal ADC ×2', loc='top').color(C_HW)
