@@ -8,7 +8,7 @@ Notation first. A star means a target ($\theta^{\ast}$), a hat means an estimate
 
 ## Where This Design Comes From
 
-Before diving in, I want to be honest about where this design comes from. It is built on the inspirational work of Adam Bäckström's [ServoProject](https://github.com/adamb314/ServoProject), design sessions with Claude (Anthropic's Fable 5 model), and my own limited understanding of control theory. I'm not a professional embedded developer or a control theory guy. I did CE/EE in school and took some basic control theory courses, and that was enough to drive parts of this design, but only to a limited degree.
+Before diving in, I want to be honest about where this design comes from. It is built on the inspirational work of two earlier projects, design sessions with Claude (Anthropic's Fable 5 model), and my own limited understanding of control theory. The first project is Adam Bäckström's [ServoProject](https://github.com/adamb314/ServoProject). The second is pat92fr's [Smarter Micro Servo (SMS) Mod](https://hackaday.io/project/176678-smarter-micro-servo-sms-mod) ([source](https://github.com/pat92fr/SMSMod)), a controller board inside an MG90S on a serial bus. The shunt read through the MCU's on-chip op-amp and the ADC sampling timed by center-aligned PWM come from it. I'm not a professional embedded developer or a control theory guy. I did CE/EE in school and took some basic control theory courses, and that was enough to drive parts of this design, but only to a limited degree.
 
 So if you see any issues or errors in the design, or would like to contribute ideas, feel free to leave a message on the [discussion board](https://github.com/orgs/OpenServoCore/discussions). I'd love to hear your thoughts.
 
