@@ -34,6 +34,8 @@ The platform facts the design assumes:
 
 TIM1 runs center-aligned PWM at `TICK_HZ` (20 kHz). Each period its CH4 compare, 52 ticks before the crest, starts the ADC's injected group, the drive's low-side terminal tap and then the shunt; the group's end (JEOC), 56 ticks past the crest, is the kernel tick. The crest's update event lands during the group, and the regular crest scan runs behind it; the trough's update event starts the trough scan. DMA1 CH1 lands both scans in the control table's tick block ([sec 7.2](#72-adc-scans-land-in-the-tick-block)) and raises no interrupt. No software starts or re-arms the tick. The kernel boots before the tick vector is unmasked, on a landed crest scan, so no tick carries the boot.
 
+The scheme of center-aligned PWM that starts the current sample from the timer comes from pat92fr's [Smarter Micro Servo (SMS) Mod](https://hackaday.io/project/176678-smarter-micro-servo-sms-mod) ([source](https://github.com/pat92fr/SMSMod)).
+
 > **The tick index is the kernel's only clock.**
 
 `sample_tick` counts executed ticks; each executed tick advances the kernel by one period; nothing in the kernel reads a wall clock. A tick that does not run is counted in `tick_lost_count` ([sec 4.6](#46-health)) and is not compensated. Ticks are lost only to a body over two periods, a flash SAVE (torque off) or a debug halt. A shunt burst runs no tick for its window.
